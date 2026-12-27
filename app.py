@@ -210,9 +210,37 @@ def graph_figure(graph, account_scores, focus):
                        hovertext=hover, hoverinfo="text",
                        marker=dict(size=sizes, color=colors, line=dict(width=1, color="white")))
     fig = go.Figure(data=[edges, nodes])
-    fig.update_layout(showlegend=False, margin=dict(l=5,r=5,t=15,b=5),
-                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      xaxis=dict(visible=False), yaxis=dict(visible=False), height=570)
+    arrows = []   
+    
+    for u, v in graph.edges():
+        x0, y0 = pos[u]
+        x1, y1 = pos[v]
+
+        arrows.append(dict(
+            x=x1,
+            y=y1,
+            ax=x0,
+            ay=y0,
+            xref="x",
+            yref="y",
+            axref="x",
+            ayref="y",
+            showarrow=True,
+            arrowhead=3,
+            arrowsize=1.3,
+            arrowwidth=1.5,
+            arrowcolor="#82909c"
+        ))
+      fig.update_layout(
+          showlegend=False,
+          margin=dict(l=5, r=5, t=15, b=5),
+          paper_bgcolor="rgba(0,0,0,0)",
+          plot_bgcolor="rgba(0,0,0,0)",
+          xaxis=dict(visible=False),
+          yaxis=dict(visible=False),
+          height=570,
+          annotations=arrows
+    ) 
     return fig
 
 # -------------------- Interface --------------------
