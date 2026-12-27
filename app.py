@@ -150,18 +150,55 @@ def analyze(raw, cols):
     df["_level"] = df["_score"].map(risk_level)
     df["_explanation"] = df["_reasons"].apply(lambda x: "; ".join(x[:3]) if x else "Сильные сигналы риска не обнаружены")
 
-    # Account score: maximum transaction score connected to account, blended with average.
+       # Account risk analysis
     account_scores = {}
-    all_accounts = set(df["_sender"]) | set(df["_receiver"])
-    for account in all_accounts:
-        related = df[(df["_sender"] == account) | (df["_receiver"] == account)]["_score"]
-        if len(related):
-            score = int(round(0.7 * related.max() + 0.3 * related.mean()))
-        else:
-            score = 0
-        account_scores[account] = score
+    account_levels = {}
+    account_reasons = {}
 
-    return df, account_scores, cycle_rows
+    all_accounts = set(df["_sender"]) | set(df["_receiver"])
+
+    for account in all_accounts:
+
+        related = df[
+            (df["_sender"] == account) |
+            (df["_receiver"] == account)
+        ]
+
+        if len(related) == 0:
+            score = 0
+            reasons = []
+        else:
+            scores = related["_score"]
+
+            # Combine maximum and average transaction risk
+            score = int(round(
+                0.7 * scores.max() +
+                0.3 * scores.mean()
+            ))
+
+            # Collect explanations from related transactions
+            reasons = []
+
+            for items in related["_reasons"]:
+                for reason in items:
+                    if reason not in reasons:
+                        reasons.append(reason)
+
+            reasons = reasons[:3]
+
+        score = max(0, min(100, score))
+
+        account_scores[account] = score
+        account_levels[account] = risk_level(score)
+        account_reasons[account] = reasons
+
+    return (
+        df,
+        account_scores,
+        cycle_rows,
+        account_levels,
+        account_reasons
+    )
 
 def make_graph(df, focus, hops=2):
     graph = nx.DiGraph()
