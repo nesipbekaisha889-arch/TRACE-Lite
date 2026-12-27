@@ -308,7 +308,7 @@ if raw.empty:
     st.error("CSV пустой.")
     st.stop()
 
-df, account_scores, cycle_rows = analyze(raw, cols)
+df, account_scores, cycle_rows, account_levels, account_reasons = analyze(raw, cols)
 total_amount = df["_amount"].sum()
 high_count = int((df["_score"] >= 70).sum())
 accounts_count = len(set(df["_sender"]) | set(df["_receiver"]))
@@ -353,9 +353,18 @@ with tab_risk:
             "reasons": suspicious["_explanation"]
         })
         st.dataframe(risk_view, use_container_width=True, hide_index=True)
-    st.subheader("Оценка счетов")
-    accounts = pd.DataFrame([{"account": a, "risk_score": s, "risk_level": risk_level(s)}
-                             for a,s in account_scores.items()]).sort_values("risk_score", ascending=False)
+       st.subheader("Оценка счетов")
+
+    accounts = pd.DataFrame([
+        {
+            "account": a,
+            "risk_score": s,
+            "risk_level": account_levels.get(a, risk_level(s)),
+            "reasons": "; ".join(account_reasons.get(a, [])) or "Нет выраженных сигналов"
+        }
+        for a, s in account_scores.items()
+    ]).sort_values("risk_score", ascending=False)
+
     st.dataframe(accounts.head(100), use_container_width=True, hide_index=True)
 
 with tab_graph:
