@@ -1,0 +1,344 @@
+from pathlib import Path
+from itertools import product
+import re
+import pandas as pd
+import numpy as np
+import streamlit as st
+import networkx as nx
+import plotly.graph_objects as go
+
+st.set_page_config(page_title="TRACE Lite | Synapse", page_icon="🔎", layout="wide")
+
+# -------------------- Column detection --------------------
+ALIASES = {
+    "transaction_id": ["transaction_id", "transactionid", "txn_id", "id", "operation_id", "транзакция", "номер транзакции"],
+    "sender": ["sender", "from", "source", "sender_account", "from_account", "account_from", "отправитель", "счет отправителя", "счёт отправителя"],
+    "receiver": ["receiver", "to", "target", "receiver_account", "to_account", "account_to", "получатель", "счет получателя", "счёт получателя"],
+    "amount": ["amount", "sum", "value", "transaction_amount", "сумма", "сумма перевода"],
+    "timestamp": ["timestamp", "datetime", "date_time", "date", "time", "transaction_date", "время", "дата", "дата и время"]
+}
+
+def norm(s):
+    return re.sub(r"[^a-zа-я0-9]+", "", str(s).lower())
+
+def detect_columns(df):
+    normalized = {norm(c): c for c in df.columns}
+    found = {}
+    for key, names in ALIASES.items():
+        for name in names:
+            if norm(name) in normalized:
+                found[key] = normalized[norm(name)]
+                break
+    missing = [k for k in ["transaction_id", "sender", "receiver", "amount", "timestamp"] if k not in found]
+    return found, missing
+
+def risk_level(score):
+    if score >= 70:
+        return "Высокий"
+    if score >= 40:
+        return "Средний"
+    return "Низкий"
+
+def time_aware_three_account_cycles(df):
+    """
+    Собственный признак: транзакция участвует в замкнутой цепочке
+    A -> B -> C -> A, где три перевода произошли в пределах 24 часов.
+    Это не доказывает мошенничество; это дополнительный сигнал для проверки.
+    """
+    edges = {}
+    for idx, row in df.iterrows():
+        if pd.isna(row["_time"]) or not row["_sender"] or not row["_receiver"]:
+            continue
+        edges.setdefault((row["_sender"], row["_receiver"]), []).append((row["_time"], idx))
+
+    # For each transaction A->B, look for B->C and C->A in the following 24h.
+    flagged = set()
+    max_window = pd.Timedelta(hours=24)
+    outgoing = {}
+    for (u, v), items in edges.items():
+        outgoing.setdefault(u, []).extend([(v, t, i) for t, i in items])
+
+    for (a, b), ab_items in edges.items():
+        b_out = outgoing.get(b, [])
+        for t1, i1 in ab_items:
+            end = t1 + max_window
+            for c, t2, i2 in b_out:
+                if c in (a, b) or t2 < t1 or t2 > end:
+                    continue
+                ca_items = edges.get((c, a), [])
+                for t3, i3 in ca_items:
+                    if t2 <= t3 <= end:
+                        flagged.update([i1, i2, i3])
+    return flagged
+
+def analyze(raw, cols):
+    df = raw.copy()
+    df["_txid"] = df[cols["transaction_id"]].astype(str)
+    df["_sender"] = df[cols["sender"]].astype(str).str.strip()
+    df["_receiver"] = df[cols["receiver"]].astype(str).str.strip()
+    df["_amount"] = pd.to_numeric(df[cols["amount"]], errors="coerce").fillna(0).clip(lower=0)
+    df["_time"] = pd.to_datetime(df[cols["timestamp"]], errors="coerce", utc=True)
+    df["_score"] = 0
+    df["_reasons"] = [[] for _ in range(len(df))]
+
+    def add_signal(mask, points, reason):
+        indexes = df.index[mask.fillna(False)]
+        df.loc[indexes, "_score"] += points
+        for i in indexes:
+            if len(df.at[i, "_reasons"]) < 3:
+                df.at[i, "_reasons"].append(reason(i))
+
+    # 1) Amount unusually high compared with the sender's typical transfer.
+    sender_median = df.groupby("_sender")["_amount"].transform("median")
+    sender_count = df.groupby("_sender")["_amount"].transform("count")
+    amount_ratio = df["_amount"] / sender_median.replace(0, np.nan)
+    add_signal((sender_count >= 3) & (amount_ratio >= 5), 22,
+               lambda i: f"Сумма примерно в {amount_ratio.loc[i]:.1f} раза выше медианы отправителя")
+
+    # 2) Night-time transaction (weak signal, never enough by itself).
+    hour = df["_time"].dt.hour
+    add_signal(hour.isin([0, 1, 2, 3, 4, 5]), 8,
+               lambda i: f"Перевод совершён ночью ({df.loc[i, '_time'].strftime('%H:%M')} UTC)")
+
+    # 3) Several outgoing transfers in a short time window.
+    df["_rapid_count"] = 0
+    valid_times = df.dropna(subset=["_time"]).sort_values("_time")
+    for sender, group in valid_times.groupby("_sender"):
+        times = group["_time"].tolist()
+        ids = group.index.tolist()
+        left = 0
+        for right in range(len(times)):
+            while times[right] - times[left] > pd.Timedelta(minutes=10):
+                left += 1
+            count = right - left + 1
+            if count >= 3:
+                df.loc[ids[left:right+1], "_rapid_count"] = count
+    add_signal(df["_rapid_count"] >= 3, 12,
+               lambda i: f"Не менее 3 исходящих переводов за 10 минут")
+
+    # 4) New account: first observed activity is followed by a large outgoing transfer.
+    first_seen = pd.concat([
+        df[["_sender", "_time"]].rename(columns={"_sender": "_account"}),
+        df[["_receiver", "_time"]].rename(columns={"_receiver": "_account"})
+    ]).groupby("_account")["_time"].min()
+    df["_first_seen"] = df["_sender"].map(first_seen)
+    age_hours = (df["_time"] - df["_first_seen"]).dt.total_seconds() / 3600
+    global_median = df["_amount"].median() if len(df) else 0
+    add_signal((age_hours <= 24) & (df["_amount"] >= max(global_median * 3, 1)), 12,
+               lambda i: "Новый счёт отправляет крупную сумму в первые 24 часа наблюдения")
+
+    # 5) Transit behaviour: account receives money and forwards a similar amount soon after.
+    incoming = {}
+    for idx, row in df.dropna(subset=["_time"]).iterrows():
+        incoming.setdefault(row["_receiver"], []).append((row["_time"], row["_amount"]))
+    transit_mask = pd.Series(False, index=df.index)
+    transit_reason = {}
+    for idx, row in df.dropna(subset=["_time"]).iterrows():
+        later = [amt for t, amt in incoming.get(row["_sender"], [])
+                 if pd.Timedelta(0) <= row["_time"] - t <= pd.Timedelta(hours=1)]
+        if later and any(amt > 0 and row["_amount"] >= 0.8 * amt for amt in later):
+            transit_mask.loc[idx] = True
+            transit_reason[idx] = "Счёт быстро пересылает дальше почти всю недавно полученную сумму"
+    add_signal(transit_mask, 20, lambda i: transit_reason.get(i, "Быстрый транзит средств"))
+
+    # 6) Own feature: a time-bounded 3-account circular route A->B->C->A.
+    cycle_rows = time_aware_three_account_cycles(df)
+    cycle_mask = pd.Series(df.index.isin(cycle_rows), index=df.index)
+    add_signal(cycle_mask, 20, lambda i: "Операция входит в замкнутую цепочку переводов между 3 счетами за 24 часа")
+
+    df["_score"] = df["_score"].clip(0, 100).astype(int)
+    df["_level"] = df["_score"].map(risk_level)
+    df["_explanation"] = df["_reasons"].apply(lambda x: "; ".join(x[:3]) if x else "Сильные сигналы риска не обнаружены")
+
+    # Account score: maximum transaction score connected to account, blended with average.
+    account_scores = {}
+    all_accounts = set(df["_sender"]) | set(df["_receiver"])
+    for account in all_accounts:
+        related = df[(df["_sender"] == account) | (df["_receiver"] == account)]["_score"]
+        if len(related):
+            score = int(round(0.7 * related.max() + 0.3 * related.mean()))
+        else:
+            score = 0
+        account_scores[account] = score
+
+    return df, account_scores, cycle_rows
+
+def make_graph(df, focus, hops=2):
+    graph = nx.DiGraph()
+    for _, row in df.iterrows():
+        s, r = row["_sender"], row["_receiver"]
+        if not s or not r:
+            continue
+        graph.add_edge(s, r, weight=float(row["_amount"]), risk=int(row["_score"]))
+    if focus not in graph:
+        return graph, set()
+    undirected = graph.to_undirected()
+    nodes = {focus}
+    frontier = {focus}
+    for _ in range(hops):
+        nxt = set()
+        for node in frontier:
+            nxt.update(undirected.neighbors(node))
+        nxt -= nodes
+        nodes |= nxt
+        frontier = nxt
+    return graph.subgraph(nodes).copy(), nodes
+
+def graph_figure(graph, account_scores, focus):
+    if len(graph.nodes) == 0:
+        return None
+    pos = nx.spring_layout(graph, seed=7, k=0.8)
+    edge_x, edge_y = [], []
+    for u, v in graph.edges():
+        x0, y0 = pos[u]; x1, y1 = pos[v]
+        edge_x += [x0, x1, None]
+        edge_y += [y0, y1, None]
+    edges = go.Scatter(x=edge_x, y=edge_y, mode="lines",
+                       line=dict(width=1, color="#82909c"),
+                       hoverinfo="none")
+    node_x, node_y, colors, sizes, labels, hover = [], [], [], [], [], []
+    for node in graph.nodes():
+        x, y = pos[node]
+        score = account_scores.get(node, 0)
+        node_x.append(x); node_y.append(y)
+        colors.append("#ef5350" if score >= 70 else "#f5b942" if score >= 40 else "#42b883")
+        sizes.append(28 if node == focus else 18)
+        labels.append(str(node))
+        hover.append(f"Счёт: {node}<br>Риск: {score}/100<br>Уровень: {risk_level(score)}")
+    nodes = go.Scatter(x=node_x, y=node_y, mode="markers+text",
+                       text=labels, textposition="top center",
+                       hovertext=hover, hoverinfo="text",
+                       marker=dict(size=sizes, color=colors, line=dict(width=1, color="white")))
+    fig = go.Figure(data=[edges, nodes])
+    fig.update_layout(showlegend=False, margin=dict(l=5,r=5,t=15,b=5),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      xaxis=dict(visible=False), yaxis=dict(visible=False), height=570)
+    return fig
+
+# -------------------- Interface --------------------
+st.title("🔎 TRACE Lite")
+st.caption("Follow the money. Reveal the network. Protect the people. | Synapse")
+st.info("TRACE Lite — помощник аналитика. Оценка риска показывает, что стоит проверить, но не доказывает мошенничество.")
+
+uploaded = st.file_uploader("Загрузите CSV с транзакциями", type=["csv"])
+if uploaded is None:
+    st.markdown("### Как начать")
+    st.write("Загрузите CSV организаторов. Приложение проверит колонки, рассчитает риск и построит граф связей.")
+    st.stop()
+
+try:
+    raw = pd.read_csv(uploaded)
+except Exception as exc:
+    st.error(f"Не удалось прочитать CSV: {exc}")
+    st.stop()
+
+cols, missing = detect_columns(raw)
+if missing:
+    st.error("Не найдены обязательные колонки: " + ", ".join(missing))
+    st.write("Колонки в вашем файле:", list(raw.columns))
+    st.write("Нужны поля: ID транзакции, отправитель, получатель, сумма, дата/время.")
+    st.stop()
+
+if raw.empty:
+    st.error("CSV пустой.")
+    st.stop()
+
+df, account_scores, cycle_rows = analyze(raw, cols)
+total_amount = df["_amount"].sum()
+high_count = int((df["_score"] >= 70).sum())
+accounts_count = len(set(df["_sender"]) | set(df["_receiver"]))
+
+c1,c2,c3,c4 = st.columns(4)
+c1.metric("Транзакции", f"{len(df):,}")
+c2.metric("Счета", f"{accounts_count:,}")
+c3.metric("Общая сумма", f"{total_amount:,.2f}")
+c4.metric("Высокий риск", f"{high_count:,}")
+
+tab_data, tab_risk, tab_graph = st.tabs(["📁 Данные", "⚠️ Риски", "🕸️ Граф"])
+
+with tab_data:
+    st.subheader("Загруженные транзакции")
+    st.caption("Первые 500 строк показаны в таблице; анализ выполняется по всему файлу.")
+    view = pd.DataFrame({
+        "transaction_id": df["_txid"],
+        "sender": df["_sender"],
+        "receiver": df["_receiver"],
+        "amount": df["_amount"],
+        "timestamp": df["_time"].astype(str),
+        "risk_score": df["_score"],
+        "risk_level": df["_level"]
+    })
+    st.dataframe(view.head(500), use_container_width=True, hide_index=True)
+    st.download_button("Скачать обработанные данные", view.to_csv(index=False).encode("utf-8-sig"),
+                       "transactions_analysis.csv", "text/csv")
+
+with tab_risk:
+    st.subheader("Подозрительные операции")
+    suspicious = df[df["_score"] >= 70].sort_values("_score", ascending=False)
+    st.write(f"Операций с оценкой 70 и выше: **{len(suspicious)}**")
+    if suspicious.empty:
+        st.warning("По текущим правилам операций с оценкой 70+ не найдено.")
+    else:
+        risk_view = pd.DataFrame({
+            "transaction_id": suspicious["_txid"],
+            "sender": suspicious["_sender"],
+            "receiver": suspicious["_receiver"],
+            "amount": suspicious["_amount"],
+            "risk_score": suspicious["_score"],
+            "reasons": suspicious["_explanation"]
+        })
+        st.dataframe(risk_view, use_container_width=True, hide_index=True)
+    st.subheader("Оценка счетов")
+    accounts = pd.DataFrame([{"account": a, "risk_score": s, "risk_level": risk_level(s)}
+                             for a,s in account_scores.items()]).sort_values("risk_score", ascending=False)
+    st.dataframe(accounts.head(100), use_container_width=True, hide_index=True)
+
+with tab_graph:
+    st.subheader("Граф связей между счетами")
+    choices = sorted(set(df["_sender"]) | set(df["_receiver"]))
+    default = choices[0] if choices else None
+    focus = st.selectbox("Выберите счёт для исследования", choices, index=0 if choices else None)
+    if focus:
+        subgraph, nodes = make_graph(df, focus, hops=2)
+        st.caption(f"Показаны выбранный счёт и его соседи на расстоянии до 2 шагов. Узлов: {len(nodes)}.")
+        fig = graph_figure(subgraph, account_scores, focus)
+        if fig:
+            st.plotly_chart(fig, use_container_width=True)
+        st.caption("Красный — высокий риск; жёлтый — средний; зелёный — низкий. Стрелки показывают направление переводов.")
+        # Find and show a simple intermediary path from focus to another account.
+        paths = []
+        for target in subgraph.nodes:
+            if target != focus and nx.has_path(subgraph, focus, target):
+                try:
+                    p = nx.shortest_path(subgraph, focus, target)
+                    if len(p) >= 3:
+                        paths.append(p)
+                except nx.NetworkXNoPath:
+                    pass
+        if paths:
+            st.write("Пример цепочки посредников: " + " → ".join(paths[0]))
+        else:
+            st.write("В выбранном фрагменте графа цепочка из двух и более переводов не найдена.")
+
+st.divider()
+st.subheader("Экспорт результата для жюри")
+results = pd.DataFrame({"transaction_id": df["_txid"], "risk_score": df["_score"]})
+csv_bytes = results.to_csv(index=False).encode("utf-8")
+if st.button("Сохранить results.csv в корень проекта"):
+    Path("results.csv").write_bytes(csv_bytes)
+    st.success(f"Сохранён results.csv: {len(results)} строк, ровно 2 колонки.")
+st.download_button("Скачать results.csv", csv_bytes, "results.csv", "text/csv")
+st.caption("Перед отправкой проверьте: в results.csv ровно 2 колонки — transaction_id,risk_score; строк столько же, сколько транзакций в демо-файле (ожидается 1000).")
+
+with st.expander("Правила риска и собственный признак"):
+    st.markdown("""
+    **Текущие сигналы (предварительные веса):**
+    - Сумма в 5+ раз выше медианы отправителя при наличии минимум 3 операций: +22.
+    - Ночное время (00:00–05:59 UTC): +8.
+    - 3+ исходящих перевода за 10 минут: +12.
+    - Новый счёт отправляет крупную сумму в первые 24 часа наблюдения: +12.
+    - Быстрая пересылка почти всей недавно полученной суммы: +20.
+    - **Собственный признак:** операция входит в замкнутую цепочку A → B → C → A за 24 часа: +20.
+
+    Это стартовые веса, а не откалиброванная модель. После получения датасета нужно проверить ложные срабатывания и согласовать веса с капитаном.
+    """)
