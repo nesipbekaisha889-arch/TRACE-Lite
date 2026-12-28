@@ -146,6 +146,38 @@ def analyze(raw, cols):
     cycle_mask = pd.Series(df.index.isin(cycle_rows), index=df.index)
     add_signal(cycle_mask, 20, lambda i: "Операция входит в замкнутую цепочку переводов между 3 счетами за 24 часа")
 
+    # 7) Young account + high-volume rapid activity.
+    # Uses the organizer's sender_account_age_days field when available.
+    age_col = next((c for c in raw.columns
+                    if norm(c) in {"senderaccountagedays", "accountagedays", "возрастсчетадни",
+                                   "возрастсчётадни"}), None)
+    df["_young_burst"] = False
+    if age_col is not None:
+        account_age = pd.to_numeric(raw[age_col], errors="coerce")
+        df["_account_age_days"] = account_age
+        valid = df.dropna(subset=["_time"]).sort_values("_time")
+        burst_indexes = set()
+        for sender, group in valid.groupby("_sender"):
+            group = group.sort_values("_time")
+            times = group["_time"].tolist()
+            ids = group.index.tolist()
+            amounts = group["_amount"].tolist()
+            left = 0
+            for right in range(len(times)):
+                while times[right] - times[left] > pd.Timedelta(hours=1):
+                    left += 1
+                window_amount = sum(amounts[left:right + 1])
+                window_count = right - left + 1
+                if (window_count >= 3 and window_amount >= max(global_median * 10, 1)):
+                    burst_indexes.update(ids[left:right + 1])
+        young_mask = account_age <= 30
+        burst_mask = pd.Series(df.index.isin(burst_indexes), index=df.index)
+        df["_young_burst"] = young_mask.fillna(False) & burst_mask
+        add_signal(df["_young_burst"], 30,
+                   lambda i: f"Молодой счёт (до 30 дней) отправил 3+ перевода за 1 час на общую сумму не менее 10× медианной суммы")
+    else:
+        df["_account_age_days"] = np.nan
+
     df["_score"] = df["_score"].clip(0, 100).astype(int)
     df["_level"] = df["_score"].map(risk_level)
     df["_explanation"] = df["_reasons"].apply(lambda x: "; ".join(x[:3]) if x else "Сильные сигналы риска не обнаружены")
