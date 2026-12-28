@@ -353,7 +353,7 @@ with tab_risk:
             "reasons": suspicious["_explanation"]
         })
         st.dataframe(risk_view, use_container_width=True, hide_index=True)
-       st.subheader("Оценка счетов")
+    st.subheader("Оценка счетов")
 
     accounts = pd.DataFrame([
         {
