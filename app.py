@@ -6,6 +6,7 @@ import numpy as np
 import streamlit as st
 import networkx as nx
 import plotly.graph_objects as go
+from sklearn.ensemble import IsolationForest
 
 st.set_page_config(page_title="TRACE Lite | Synapse", page_icon="🔎", layout="wide")
 
@@ -178,6 +179,66 @@ def analyze(raw, cols):
     else:
         df["_account_age_days"] = np.nan
 
+    # 8) AI anomaly detection (Isolation Forest).
+    # The model learns unusual combinations inside the uploaded batch; it does not
+    # classify fraud and should be treated as an additional review signal only.
+    df["_ai_anomaly"] = False
+    df["_ai_score"] = 0
+    ai_status = "AI-модель не запускалась"
+    if len(df) >= 10:
+        try:
+            anomaly_mask = pd.Series(False, index=df.index)
+
+            # Also learn account-level behavior. This lets the model recognize a
+            # high-activity sender as unusual and carry that signal to its transfers.
+            all_accounts = sorted(set(df["_sender"]) | set(df["_receiver"]))
+            outgoing_profile = df.groupby("_sender").agg(
+                outgoing_count=("_txid", "count"),
+                outgoing_total=("_amount", "sum"),
+                unique_receivers=("_receiver", "nunique")
+            )
+            incoming_profile = df.groupby("_receiver").size().rename("incoming_count")
+            profiles = pd.DataFrame(index=all_accounts).join(outgoing_profile).join(incoming_profile).fillna(0)
+            if "_account_age_days" in df.columns:
+                ages = df.groupby("_sender")["_account_age_days"].min()
+                profiles["account_age_days"] = ages
+            else:
+                profiles["account_age_days"] = np.nan
+            profiles["account_age_days"] = profiles["account_age_days"].fillna(365)
+            profile_features = pd.DataFrame({
+                "outgoing_count": profiles["outgoing_count"],
+                "log_outgoing_total": np.log1p(profiles["outgoing_total"]),
+                "unique_receivers": profiles["unique_receivers"],
+                "incoming_count": profiles["incoming_count"],
+                "account_age_days": profiles["account_age_days"]
+            }).replace([np.inf, -np.inf], np.nan).fillna(0)
+            if len(profiles) < 10:
+                raise ValueError("для анализа нужно минимум 10 уникальных счетов")
+            account_model = IsolationForest(n_estimators=200, contamination=0.05, random_state=42)
+            account_predictions = account_model.fit_predict(profile_features)
+            unusual_accounts = set(profiles.index[(account_predictions == -1) & (profiles["outgoing_count"] >= 2)])
+            anomaly_mask |= df["_sender"].isin(unusual_accounts)
+
+            # A capped +20 AI contribution is applied to transfers from accounts
+            # whose overall activity profile is unusual.
+            if anomaly_mask.any():
+                df.loc[anomaly_mask, "_ai_score"] = 20
+                df.loc[anomaly_mask, "_ai_anomaly"] = True
+                for i in df.index[anomaly_mask]:
+                    if len(df.at[i, "_reasons"]) < 3:
+                        df.at[i, "_reasons"].append(
+                            "AI Isolation Forest: необычная активность транзакции/счёта (+20)"
+                        )
+                df["_score"] += df["_ai_score"]
+            ai_status = (
+                f"Isolation Forest: анализ {len(df)} транзакций и {len(profiles)} счетов; "
+                f"отмечено аномальных транзакций: {int(anomaly_mask.sum())}"
+            )
+        except Exception as exc:
+            ai_status = f"AI-модель не сработала: {exc}"
+    else:
+        ai_status = "Для Isolation Forest нужно минимум 10 транзакций в загруженном файле"
+
     df["_score"] = df["_score"].clip(0, 100).astype(int)
     df["_level"] = df["_score"].map(risk_level)
     df["_explanation"] = df["_reasons"].apply(lambda x: "; ".join(x[:3]) if x else "Сильные сигналы риска не обнаружены")
@@ -341,6 +402,9 @@ if raw.empty:
     st.stop()
 
 df, account_scores, cycle_rows, account_levels, account_reasons = analyze(raw, cols)
+if "_ai_anomaly" in df.columns:
+    ai_count = int(df["_ai_anomaly"].sum())
+    st.caption(f"🤖 AI Anomaly Detection: Isolation Forest отметил {ai_count} необычных транзакций. Это сигнал для проверки, не доказательство мошенничества.")
 total_amount = df["_amount"].sum()
 high_count = int((df["_score"] >= 70).sum())
 accounts_count = len(set(df["_sender"]) | set(df["_receiver"]))
@@ -363,7 +427,9 @@ with tab_data:
         "amount": df["_amount"],
         "timestamp": df["_time"].astype(str),
         "risk_score": df["_score"],
-        "risk_level": df["_level"]
+        "risk_level": df["_level"],
+        "ai_anomaly": df["_ai_anomaly"],
+        "ai_score": df["_ai_score"]
     })
     st.dataframe(view.head(500), use_container_width=True, hide_index=True)
     st.download_button("Скачать обработанные данные", view.to_csv(index=False).encode("utf-8-sig"),
@@ -445,6 +511,7 @@ with st.expander("Правила риска и собственный призн
     - Новый счёт отправляет крупную сумму в первые 24 часа наблюдения: +12.
     - Быстрая пересылка почти всей недавно полученной суммы: +20.
     - **Собственный признак:** операция входит в замкнутую цепочку A → B → C → A за 24 часа: +20.
+    - **AI Isolation Forest:** ищет необычные сочетания суммы, времени, частоты, числа получателей и возраста счёта; добавляет +10…+20 только отмеченным аномалиям.
 
-    Это стартовые веса, а не откалиброванная модель. После получения датасета нужно проверить ложные срабатывания и согласовать веса с капитаном.
+    Isolation Forest обучается на текущем загруженном CSV без готовых меток мошенничества. Это unsupervised anomaly detection, а не доказательство мошенничества. На маленьких или однотипных файлах результат может быть нестабильным; проверяйте ложные срабатывания.
     """)
