@@ -293,6 +293,49 @@ def analyze(raw, cols):
         account_reasons
     )
 
+def detect_communities(df):
+    """
+    Выделяет сообщества связанных счетов алгоритмом Louvain.
+    Для устойчивости вес ребра равен числу переводов между двумя счетами,
+    а не сумме денег. Если Louvain недоступен, используется greedy modularity.
+    """
+    graph = nx.Graph()
+    for _, row in df.iterrows():
+        sender, receiver = str(row["_sender"]), str(row["_receiver"])
+        if not sender or not receiver or sender == receiver:
+            continue
+        if graph.has_edge(sender, receiver):
+            graph[sender][receiver]["weight"] += 1
+        else:
+            graph.add_edge(sender, receiver, weight=1)
+
+    if graph.number_of_nodes() == 0:
+        return {}
+
+    try:
+        if hasattr(nx.community, "louvain_communities"):
+            groups = nx.community.louvain_communities(
+                graph, weight="weight", resolution=1.0, seed=42
+            )
+        else:
+            groups = nx.community.greedy_modularity_communities(
+                graph, weight="weight"
+            )
+    except Exception:
+        groups = list(nx.connected_components(graph))
+
+    # Stable numbering: largest groups first, then alphabetical by first account.
+    groups = sorted(
+        [set(group) for group in groups],
+        key=lambda group: (-len(group), min(map(str, group)))
+    )
+    return {
+        account: community_id
+        for community_id, group in enumerate(groups, start=1)
+        for account in group
+    }
+
+
 def make_graph(df, focus, hops=2):
     graph = nx.DiGraph()
     for _, row in df.iterrows():
@@ -402,6 +445,7 @@ if raw.empty:
     st.stop()
 
 df, account_scores, cycle_rows, account_levels, account_reasons = analyze(raw, cols)
+community_map = detect_communities(df)
 if "_ai_anomaly" in df.columns:
     ai_count = int(df["_ai_anomaly"].sum())
     st.caption(f"🤖 AI Anomaly Detection: Isolation Forest отметил {ai_count} необычных транзакций. Это сигнал для проверки, не доказательство мошенничества.")
@@ -415,7 +459,9 @@ c2.metric("Счета", f"{accounts_count:,}")
 c3.metric("Общая сумма", f"{total_amount:,.2f}")
 c4.metric("Высокий риск", f"{high_count:,}")
 
-tab_data, tab_risk, tab_graph = st.tabs(["📁 Данные", "⚠️ Риски", "🕸️ Граф"])
+tab_data, tab_risk, tab_graph, tab_communities = st.tabs([
+    "📁 Данные", "⚠️ Риски", "🕸️ Граф", "🧩 Сообщества"
+])
 
 with tab_data:
     st.subheader("Загруженные транзакции")
@@ -477,6 +523,16 @@ with tab_graph:
         if fig:
             st.plotly_chart(fig, use_container_width=True)
         st.caption("Красный — высокий риск; жёлтый — средний; зелёный — низкий. Стрелки показывают направление переводов.")
+        community_id = community_map.get(focus)
+        if community_id is not None:
+            members = sorted(
+                [account for account, group_id in community_map.items()
+                 if group_id == community_id]
+            )
+            st.info(
+                f"Выбранный счёт относится к сообществу №{community_id}. "
+                f"Связанных счетов в группе: {len(members)}."
+            )
         # Find and show a simple intermediary path from focus to another account.
         paths = []
         for target in subgraph.nodes:
@@ -491,6 +547,57 @@ with tab_graph:
             st.write("Пример цепочки посредников: " + " → ".join(paths[0]))
         else:
             st.write("В выбранном фрагменте графа цепочка из двух и более переводов не найдена.")
+
+with tab_communities:
+    st.subheader("Автоматически найденные сообщества счетов")
+    st.caption(
+        "Louvain группирует счета по плотности связей между ними. "
+        "Сообщество — это структура переводов, а не доказательство сговора или мошенничества."
+    )
+    if not community_map:
+        st.warning("Недостаточно связей для выделения сообществ.")
+    else:
+        community_rows = []
+        for community_id in sorted(set(community_map.values())):
+            members = [
+                account for account, group_id in community_map.items()
+                if group_id == community_id
+            ]
+            member_scores = [account_scores.get(account, 0) for account in members]
+            community_rows.append({
+                "community": community_id,
+                "accounts": len(members),
+                "high_risk_accounts": sum(score >= 70 for score in member_scores),
+                "average_account_risk": round(
+                    sum(member_scores) / len(member_scores), 1
+                ) if member_scores else 0,
+                "members": ", ".join(sorted(map(str, members))[:30])
+            })
+        community_table = pd.DataFrame(community_rows).sort_values(
+            ["accounts", "average_account_risk"], ascending=[False, False]
+        )
+        st.metric("Найдено сообществ", len(community_table))
+        st.dataframe(community_table, use_container_width=True, hide_index=True)
+        st.download_button(
+            "Скачать сообщества (CSV)",
+            community_table.to_csv(index=False).encode("utf-8-sig"),
+            "trace_communities.csv",
+            "text/csv"
+        )
+
+
+with st.expander("Технологический стек"):
+    st.markdown("""
+    - **Python 3.10+** — язык приложения.
+    - **pandas + NumPy** — загрузка, очистка и анализ CSV.
+    - **scikit-learn (Isolation Forest)** — поиск необычных сочетаний признаков без готовой разметки.
+    - **NetworkX** — граф переводов и поиск сообществ Louvain.
+    - **Plotly** — интерактивная визуализация графа.
+    - **Streamlit** — интерфейс и загрузка файлов без отдельного frontend/backend.
+    - **GitHub + Streamlit Community Cloud** — хранение кода и публикация демо.
+
+    Neo4j, PostgreSQL, FastAPI и Docker не требуются для текущего прототипа.
+    """)
 
 st.divider()
 st.subheader("Экспорт результата для жюри")
