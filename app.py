@@ -1,4 +1,5 @@
 from pathlib import Path
+from io import BytesIO
 from itertools import product
 import re
 import pandas as pd
@@ -416,10 +417,111 @@ def graph_figure(graph, account_scores, focus):
     ) 
     return fig
 
+
+
+def build_analyst_pdf(account, account_score, account_level, reasons, transactions):
+    """Create a concise analyst PDF with explicit limitations and human-review guidance."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from xml.sax.saxutils import escape
+
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=A4, rightMargin=16*mm, leftMargin=16*mm,
+        topMargin=15*mm, bottomMargin=15*mm
+    )
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(
+        name="SmallNote", parent=styles["BodyText"], fontSize=8,
+        leading=11, textColor=colors.HexColor("#444444")
+    ))
+    story = [
+        Paragraph("TRACE Lite — справка аналитика", styles["Title"]),
+        Spacer(1, 5*mm),
+        Paragraph(
+            "<b>Важно:</b> это вспомогательная оценка для проверки. "
+            "Она не доказывает мошенничество и не принимает решения о блокировке. "
+            "Окончательное решение принимает человек.",
+            styles["BodyText"]
+        ),
+        Spacer(1, 4*mm),
+        Paragraph(f"<b>Счёт:</b> {escape(str(account))}", styles["BodyText"]),
+        Paragraph(
+            f"<b>Риск-скор:</b> {int(account_score)}/100 "
+            f"({escape(str(account_level))})",
+            styles["BodyText"]
+        ),
+        Spacer(1, 3*mm),
+        Paragraph("Объяснение сигналов", styles["Heading2"])
+    ]
+    if reasons:
+        for reason in reasons:
+            story.append(Paragraph("• " + escape(str(reason)), styles["BodyText"]))
+    else:
+        story.append(Paragraph("Выраженные сигналы не обнаружены.", styles["BodyText"]))
+
+    story += [Spacer(1, 4*mm), Paragraph("Связанные транзакции", styles["Heading2"])]
+    table_data = [["ID операции", "Отправитель", "Получатель", "Сумма", "Риск"]]
+    for _, row in transactions.head(30).iterrows():
+        table_data.append([
+            str(row["_txid"])[:24], str(row["_sender"])[:20],
+            str(row["_receiver"])[:20], f"{float(row['_amount']):,.2f}",
+            str(int(row["_score"]))
+        ])
+    table = Table(table_data, repeatRows=1, colWidths=[32*mm, 35*mm, 35*mm, 30*mm, 18*mm])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#263746")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#B8C2CC")),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 7),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F2F5F7")]),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story += [table, Spacer(1, 5*mm), Paragraph("Ограничения и возможные ошибки", styles["Heading2"])]
+    limitations = [
+        "Крупный перевод может быть законной покупкой, например автомобиля или недвижимости.",
+        "Ночное время, частые переводы и молодость счёта сами по себе не доказывают нарушение.",
+        "Isolation Forest ищет статистически необычные сочетания признаков и может давать ложные срабатывания или пропуски.",
+        "Связи и сообщества в графе показывают структуру переводов, а не сговор.",
+        "Результат зависит от полноты, качества и репрезентативности загруженного тестового CSV."
+    ]
+    for item in limitations:
+        story.append(Paragraph("• " + escape(item), styles["BodyText"]))
+    story += [
+        Spacer(1, 3*mm),
+        Paragraph(
+            "<b>Принцип справедливости:</b> город и канал перевода не используются "
+            "как самостоятельная причина высокого риска. Возраст счёта учитывается "
+            "только в сочетании с другими признаками активности.",
+            styles["SmallNote"]
+        ),
+        Spacer(1, 2*mm),
+        Paragraph(
+            "Демо предназначено только для вымышленных/синтетических данных. "
+            "Не загружайте реальные имена, номера карт, ИИН или банковские выгрузки.",
+            styles["SmallNote"]
+        )
+    ]
+    doc.build(story)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
 # -------------------- Interface --------------------
 st.title("🔎 TRACE Lite")
 st.caption("Follow the money. Reveal the network. Protect the people. | Synapse")
 st.info("TRACE Lite — помощник аналитика. Оценка риска показывает, что стоит проверить, но не доказывает мошенничество.")
+st.warning(
+    "Демо-режим: загружайте только вымышленные/синтетические данные. "
+    "Не используйте реальные имена, номера карт, ИИН или банковские выгрузки. "
+    "TRACE Lite не блокирует счета и не определяет виновность."
+)
 
 uploaded = st.file_uploader("Загрузите CSV с транзакциями", type=["csv"])
 if uploaded is None:
@@ -486,7 +588,10 @@ with tab_risk:
     suspicious = df[df["_score"] >= 70].sort_values("_score", ascending=False)
     st.write(f"Операций с оценкой 70 и выше: **{len(suspicious)}**")
     if suspicious.empty:
-        st.warning("По текущим правилам операций с оценкой 70+ не найдено.")
+        st.info(
+            "Операции с высоким риском не найдены. "
+            "Средние и низкие оценки также не являются гарантией безопасности."
+        )
     else:
         risk_view = pd.DataFrame({
             "transaction_id": suspicious["_txid"],
@@ -497,8 +602,32 @@ with tab_risk:
             "reasons": suspicious["_explanation"]
         })
         st.dataframe(risk_view, use_container_width=True, hide_index=True)
-    st.subheader("Оценка счетов")
+        st.markdown("#### Почему операция получила высокий риск?")
+        for _, item in suspicious.iterrows():
+            with st.expander(f"Операция {item['_txid']} — {int(item['_score'])}/100"):
+                st.write("**Причины:**")
+                for reason in item["_reasons"][:3]:
+                    st.write(f"- {reason}")
+                if not item["_reasons"]:
+                    st.write("Выраженные сигналы не обнаружены.")
 
+        st.markdown("#### Ручная проверка")
+        review_options = suspicious["_txid"].astype(str).tolist()
+        selected_for_review = st.multiselect(
+            "Выберите операции для отметки",
+            review_options,
+            key="review_selection"
+        )
+        if "reviewed_transaction_ids" not in st.session_state:
+            st.session_state["reviewed_transaction_ids"] = set()
+        if st.button("Отметить для проверки", disabled=not selected_for_review):
+            st.session_state["reviewed_transaction_ids"].update(selected_for_review)
+            st.success(f"Отмечено для проверки: {len(selected_for_review)} операций.")
+        reviewed = st.session_state["reviewed_transaction_ids"]
+        if reviewed:
+            st.caption("Отмечены для ручной проверки: " + ", ".join(sorted(reviewed)))
+
+    st.subheader("Оценка счетов")
     accounts = pd.DataFrame([
         {
             "account": a,
@@ -510,6 +639,29 @@ with tab_risk:
     ]).sort_values("risk_score", ascending=False)
 
     st.dataframe(accounts.head(100), use_container_width=True, hide_index=True)
+    st.markdown("#### PDF-отчёт по счёту")
+    account_choices = accounts["account"].astype(str).tolist()
+    if account_choices:
+        report_account = st.selectbox(
+            "Выберите счёт для отчёта", account_choices, key="pdf_report_account"
+        )
+        related_report = df[
+            (df["_sender"].astype(str) == report_account) |
+            (df["_receiver"].astype(str) == report_account)
+        ].sort_values("_score", ascending=False)
+        pdf_bytes = build_analyst_pdf(
+            report_account,
+            account_scores.get(report_account, 0),
+            account_levels.get(report_account, "Низкий"),
+            account_reasons.get(report_account, []),
+            related_report
+        )
+        st.download_button(
+            "Скачать PDF-отчёт аналитика",
+            data=pdf_bytes,
+            file_name=f"TRACE_report_{report_account}.pdf",
+            mime="application/pdf"
+        )
 
 with tab_graph:
     st.subheader("Граф связей между счетами")
@@ -621,4 +773,6 @@ with st.expander("Правила риска и собственный призн
     - **AI Isolation Forest:** ищет необычные сочетания суммы, времени, частоты, числа получателей и возраста счёта; добавляет +10…+20 только отмеченным аномалиям.
 
     Isolation Forest обучается на текущем загруженном CSV без готовых меток мошенничества. Это unsupervised anomaly detection, а не доказательство мошенничества. На маленьких или однотипных файлах результат может быть нестабильным; проверяйте ложные срабатывания.
+
+    **Этика и ограничения:** город и канал не используются как самостоятельная причина высокого риска. Возраст счёта влияет только в сочетании с другими признаками активности. Большой законный платёж (например, покупка автомобиля) может выглядеть необычно. Решение о дальнейших действиях всегда принимает человек.
     """)
