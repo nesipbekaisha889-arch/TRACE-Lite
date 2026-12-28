@@ -268,7 +268,7 @@ def graph_figure(graph, account_scores, focus):
             arrowwidth=1.5,
             arrowcolor="#82909c"
         ))
-      fig.update_layout(
+    fig.update_layout(
           showlegend=False,
           margin=dict(l=5, r=5, t=15, b=5),
           paper_bgcolor="rgba(0,0,0,0)",
