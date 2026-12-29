@@ -292,7 +292,8 @@ def analyze(raw, cols):
         account_scores,
         cycle_rows,
         account_levels,
-        account_reasons
+        account_reasons,
+        ai_status
     )
 
 def detect_communities(df):
@@ -547,7 +548,7 @@ if raw.empty:
     st.error("CSV пустой.")
     st.stop()
 
-df, account_scores, cycle_rows, account_levels, account_reasons = analyze(raw, cols)
+df, account_scores, cycle_rows, account_levels, account_reasons, ai_status = analyze(raw, cols)
 community_map = detect_communities(df)
 if "_ai_anomaly" in df.columns:
     ai_count = int(df["_ai_anomaly"].sum())
