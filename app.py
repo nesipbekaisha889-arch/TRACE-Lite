@@ -366,12 +366,19 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     global_median = float(work["amount"].median()) if n > 0 else 0.0
 
     # Индекс возраста счёта (только известные значения)
-    known_age = (
-        work.dropna(subset=["sender_account_age_days"])
-        .groupby("sender_account")["sender_account_age_days"]
-        .min()
-        .to_dict()
-    )
+    known_age = {}
+
+    age_data = work.dropna(subset=["sender_account_age_days"])
+
+    # Отправитель шотының жасын сақтау
+    for _, row in age_data.iterrows():
+        account = row["sender_account"]
+        age = row["sender_account_age_days"]
+
+        if account not in known_age:
+            known_age[account] = age
+        else:
+            known_age[account] = min(known_age[account], age)
 
     # --- Сигнал 1: Необычно большая сумма ---
     sender_counts = work.groupby("sender_account")["amount"].transform("count")
