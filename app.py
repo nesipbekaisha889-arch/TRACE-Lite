@@ -585,8 +585,8 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 if not pd.isna(known_age.get(r_o, np.nan)) and known_age[r_o] <= p["young_age_days"]
             )
              known_recipients = [
-                r_o for r_o in unique_recv.keys()
-                if not pd.isna(known_age.get(r_o, np.nan))
+                 r_o for r_o in unique_recv.keys()
+                 if not pd.isna(known_age.get(r_o, np.nan))
             ]
 
             # Если возраст получателей известен, проверяем минимум молодых счетов
