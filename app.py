@@ -39,7 +39,8 @@ CONFIG = {
         "ai_anomaly_max": 20,       # Сигнал 8 (максимум)
         "multi_hop": 38,            # Алгоритм A
         "splitting": 35,            # Алгоритм B
-        "extreme_amount": 22,       # Алгоритм C 
+        "extreme_amount": 22,       # Алгоритм C
+        "fan_out_in": 45,           # Алгоритм D
     },
     # Параметры алгоритмов
     "params": {
@@ -820,7 +821,10 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     ai_score_map[acc_name] = 0.0
             for idx, row in work.iterrows():
                 s_acc = row["sender_account"]
-                if s_acc in ai_anomalous_accounts:
+                if (
+                    s_acc in ai_anomalous_accounts
+                    and s_acc not in batch_payout_accounts
+                ):
                     add_signal(
                         idx, "ai_anomaly", ai_score_map[s_acc],
                         "AI-модель Isolation Forest отметила статистически необычную активность счёта отправителя.",
