@@ -584,9 +584,9 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 1 for r_o in unique_recv.keys()
                 if not pd.isna(known_age.get(r_o, np.nan)) and known_age[r_o] <= p["young_age_days"]
             )
-                        known_recipients = [
-                r_o for r_o in unique_recv.keys()
-                if not pd.isna(known_age.get(r_o, np.nan))
+             known_recipients = [
+                 r_o for r_o in unique_recv.keys()
+                 if not pd.isna(known_age.get(r_o, np.nan))
             ]
 
             if known_recipients and young_out < p["split_min_young_out"]:
