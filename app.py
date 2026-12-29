@@ -323,6 +323,23 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
             "Сумма значительно превышает обычный размер переводов отправителя.",
         )
 
+    # --- Дополнительный сигнал: Экстремально крупная транзакция ---
+    extreme_threshold = float(work["amount"].quantile(0.99))
+
+    if extreme_threshold > 0:
+        extreme_mask = work["amount"] >= extreme_threshold
+
+        for idx in work.index[extreme_mask]:
+            add_signal(
+                idx,
+                "extreme_amount",
+                w["extreme_amount"],
+                f"Сумма превышает или равна 99-му перцентилю "
+                f"датасета ({extreme_threshold:,.2f}). "
+                "Требуется ручная проверка."
+            )
+
+
     # --- Сигнал 2: Ночное время (00:00 - 05:59 UTC) ---
     hours = work["timestamp"].dt.hour
     s2_mask = (hours >= p["night_hours_utc"][0]) & (hours <= p["night_hours_utc"][1])
@@ -561,6 +578,170 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 "tx_ids": out_tx_ids,
                 "amount_start": amt_in,
             })
+    
+    # --- Алгоритм C: Fan-out -> Fan-in ---
+    # Один источник распределяет средства между несколькими счетами,
+    # после чего эти счета переводят средства на общий счёт.
+
+    fan_in_chains = []
+    fan_window = timedelta(minutes=p["split_window_min"])
+
+    # Индекс входящих транзакций каждого счёта
+    incoming_for_account = {}
+    for idx, row in work.iterrows():
+        incoming_for_account.setdefault(
+            row["receiver_account"], []
+        ).append((
+            row["timestamp"],
+            row["sender_account"],
+            idx,
+            float(row["amount"])
+        ))
+
+    # Ищем несколько отправителей, переводящих деньги одному получателю
+    for target, grp in work.groupby("receiver_account", sort=False):
+
+        grp = grp.sort_values("timestamp")
+        rows = list(grp.iterrows())
+
+        left = 0
+
+        for right in range(len(rows)):
+            t_right = rows[right][1]["timestamp"]
+
+            while (
+                left < right
+                and t_right - rows[left][1]["timestamp"] > fan_window
+            ):
+                left += 1
+
+            window_rows = rows[left:right + 1]
+
+            senders = {
+                row["sender_account"]
+                for _, row in window_rows
+            }
+
+            if len(senders) < p["split_min_receivers"]:
+                continue
+
+            # Для каждого отправителя ищем предыдущий перевод
+            # от общего первоначального источника.
+            origin_matches = {}
+
+            for sender in senders:
+                candidates = incoming_for_account.get(sender, [])
+
+                for t_in, origin, in_idx, in_amount in candidates:
+                    sender_returns = [
+                        row for _, row in window_rows
+                        if row["sender_account"] == sender
+                    ]
+
+                    latest_return = min(
+                        row["timestamp"] for row in sender_returns
+                    )
+
+                    if (
+                        t_in <= latest_return
+                        and latest_return - t_in <= fan_window
+                        and origin != sender
+                    ):
+                        origin_matches.setdefault(
+                            origin, {}
+                        )[sender] = (
+                            t_in, in_idx, in_amount
+                        )
+
+            # Нужен общий источник минимум для трёх отправителей
+            valid_origins = [
+                (origin, matches)
+                for origin, matches in origin_matches.items()
+                if len(matches) >= p["split_min_receivers"]
+            ]
+
+            if not valid_origins:
+                continue
+
+            origin, matches = max(
+                valid_origins,
+                key=lambda item: len(item[1])
+            )
+
+            matched_senders = set(matches.keys())
+
+            return_rows = [
+                (idx, row)
+                for idx, row in window_rows
+                if row["sender_account"] in matched_senders
+            ]
+
+            # Суммы первоначального распределения и обратного сбора
+            upstream_total = sum(
+                item[2] for item in matches.values()
+            )
+
+            return_total = sum(
+                float(row["amount"])
+                for _, row in return_rows
+            )
+
+            if upstream_total <= 0:
+                continue
+
+            ratio = return_total / upstream_total
+
+            if not (
+                p["split_ratio_min"]
+                <= ratio
+                <= p["split_ratio_max"]
+            ):
+                continue
+
+            reason_fi = (
+                f"Fan-out → Fan-in: средства от {origin} "
+                f"прошли через {len(matched_senders)} "
+                f"промежуточных счетов и собрались на {target}. "
+                f"Возвращено {ratio * 100:.1f}% исходной суммы."
+            )
+
+            involved_ids = []
+
+            # Отмечаем первоначальные переводы
+            for _, in_idx, _ in matches.values():
+                add_signal(
+                    in_idx,
+                    "fan_out_in",
+                    45,
+                    reason_fi
+                )
+                involved_ids.append(
+                    work.at[in_idx, "transaction_id"]
+                )
+
+            # Отмечаем переводы на общий счёт
+            for return_idx, _ in return_rows:
+                add_signal(
+                    return_idx,
+                    "fan_out_in",
+                    45,
+                    reason_fi
+                )
+                involved_ids.append(
+                    work.at[return_idx, "transaction_id"]
+                )
+
+            fan_in_chains.append({
+                "type": "Fan-out → Fan-in",
+                "origin": origin,
+                "destination": target,
+                "intermediary_accounts": len(matched_senders),
+                "amount_start": round(upstream_total, 2),
+                "amount_returned": round(return_total, 2),
+                "return_ratio": round(ratio, 4),
+                "tx_ids": involved_ids,
+            })
+   
 
     # --- Сигнал 8: AI Anomaly Detection (Isolation Forest по поведению счетов) ---
     all_accounts = sorted(set(work["sender_account"]).union(set(work["receiver_account"])))
