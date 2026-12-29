@@ -66,7 +66,7 @@ CONFIG = {
         "multihop_ratio_min": 0.65,
         "multihop_ratio_max": 1.05,
         "multihop_min_young_interm": 2,
-        "multihop_max_depth": 4,  # 3 прыжка = A -> B -> C -> D; 4 прыжка = A -> B -> C -> D -> E
+        "multihop_max_depth": 4,
         "split_window_min": 60,
         "split_min_receivers": 3,
         "split_ratio_min": 0.80,
@@ -163,9 +163,14 @@ def compute_sha256(data_bytes: bytes) -> str:
 
 
 def normalize_columns(df: pd.DataFrame) -> Tuple[Optional[pd.DataFrame], List[str], Dict[str, str]]:
-    """Нормализует имена столбцов через систему aliases (RU/EN)."""
+    """Нормализует имена столбцов через систему aliases (RU/EN) и устраняет дубликаты имён."""
     col_map: Dict[str, str] = {}
-    lower_cols = {str(c).strip().lower().replace(" ", "_"): c for c in df.columns}
+    lower_cols: Dict[str, object] = {}
+    for c in df.columns:
+        key = str(c).strip().lower().replace(" ", "_")
+        if key not in lower_cols:
+            lower_cols[key] = c
+
     for canonical, aliases in COLUMN_ALIASES.items():
         for alias in aliases:
             key = alias.lower().replace(" ", "_")
@@ -180,6 +185,9 @@ def normalize_columns(df: pd.DataFrame) -> Tuple[Optional[pd.DataFrame], List[st
         return None, missing, col_map
 
     renamed = df.rename(columns=col_map).copy()
+    # Если после переименования остались дублирующиеся имена столбцов, оставляем первое вхождение
+    if renamed.columns.duplicated().any():
+        renamed = renamed.loc[:, ~renamed.columns.duplicated(keep="first")].copy()
     return renamed, [], col_map
 
 
@@ -251,7 +259,7 @@ def preprocess_dataframe(raw_bytes: bytes) -> Tuple[Optional[pd.DataFrame], Opti
 
     stats["initial_rows"] = int(len(df))
     df = df.copy()
-    df["_orig_idx"] = np.arange(len(df), dtype=int)
+    df["_orig_idx"] = np.arange(len(df), dtype=np.int64)
 
     df["transaction_id"] = df["transaction_id"].astype(str).str.strip()
     df["sender_account"] = df["sender_account"].astype(str).str.strip()
@@ -260,7 +268,6 @@ def preprocess_dataframe(raw_bytes: bytes) -> Tuple[Optional[pd.DataFrame], Opti
     non_empty_tx_mask = df["transaction_id"].ne("") & df["transaction_id"].str.lower().ne("nan")
     stats["duplicate_ids"] = int(df.loc[non_empty_tx_mask, "transaction_id"].duplicated().sum())
 
-    # Преобразование суммы: убираем пробелы и заменяем запятую на точку
     cleaned_amount_str = (
         df["amount"]
         .astype(str)
@@ -269,11 +276,8 @@ def preprocess_dataframe(raw_bytes: bytes) -> Tuple[Optional[pd.DataFrame], Opti
         .str.replace(",", ".", regex=False)
     )
     df["amount"] = pd.to_numeric(cleaned_amount_str, errors="coerce")
-
-    # Преобразование даты/времени в UTC
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce", utc=True)
 
-    # Возраст счёта: сохраняем NaN если неизвестен; отрицательный возраст считаем некорректным значением
     if "sender_account_age_days" in df.columns:
         age_num = pd.to_numeric(
             df["sender_account_age_days"].astype(str).str.replace(",", ".", regex=False),
@@ -338,7 +342,6 @@ def generate_demo_csv() -> bytes:
     rows = []
     tx_counter = 1
 
-    # 950 фоновых транзакций
     for _ in range(950):
         s, r = rng.choice(accounts, size=2, replace=False)
         amt = round(float(rng.lognormal(mean=8.2, sigma=0.7)), 2)
@@ -362,7 +365,7 @@ def generate_demo_csv() -> bytes:
     rows.append([f"TX{tx_counter:05d}", "ACC_MH_2", "ACC_MH_3", 142000.0, (t_mh + timedelta(minutes=15)).isoformat(), "Web Banking", "Astana", 12]); tx_counter += 1
     rows.append([f"TX{tx_counter:05d}", "ACC_MH_3", "ACC_MH_4", 136000.0, (t_mh + timedelta(minutes=30)).isoformat(), "Web Banking", "Almaty", 10]); tx_counter += 1
 
-    # Suspicious Splitting: SRC -> HUB -> {OUT1, OUT2, OUT3} (ночь UTC + молодые получатели)
+    # Suspicious Splitting: SRC -> HUB -> {OUT1, OUT2, OUT3}
     t_sp = base_time + timedelta(days=4, hours=2)
     rows.append([f"TX{tx_counter:05d}", "ACC_SP_SRC", "ACC_SP_HUB", 210000.0, t_sp.isoformat(), "P2P Card", "Almaty", 200]); tx_counter += 1
     rows.append([f"TX{tx_counter:05d}", "ACC_SP_HUB", "ACC_SP_O1", 68000.0, (t_sp + timedelta(minutes=12)).isoformat(), "P2P Card", "Almaty", 8]); tx_counter += 1
@@ -407,7 +410,7 @@ def _find_long_cycles(
     window: timedelta,
     max_branches: int,
 ) -> List[Tuple[List[str], List[int]]]:
-    """Ищет замкнутые циклы длины 4..max_hops с ограничением ветвления для предсказуемого времени работы."""
+    """Ищет замкнутые циклы длины 4..max_hops с ограничением ветвления."""
     found: List[Tuple[List[str], List[int]]] = []
     seen_tx_sets: Set[Tuple[int, ...]] = set()
 
@@ -417,9 +420,7 @@ def _find_long_cycles(
                 continue
 
             def dfs(curr_acc: str, curr_t: pd.Timestamp, path_accs: List[str], path_idxs: List[int]) -> None:
-                if len(found) >= 200:
-                    return
-                if len(path_idxs) >= max_hops:
+                if len(found) >= 200 or len(path_idxs) >= max_hops:
                     return
                 for t_next, nxt_acc, tx_i in edges_by_sender.get(curr_acc, [])[:max_branches]:
                     if t_next < curr_t or (t_next - t0) > window:
@@ -444,7 +445,6 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     w = CONFIG["weights"]
     caps = CONFIG["context_caps"]
 
-    # Детерминированная сортировка для независимости от исходного порядка строк CSV
     work = (
         df.copy()
         .sort_values(["timestamp", "transaction_id", "_orig_idx"], kind="mergesort")
@@ -452,9 +452,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     )
     n = len(work)
 
-    # Индивидуальные сигналы на транзакцию: {signal_key: (weight, explanation)}
     signals_per_tx: List[Dict[str, Tuple[float, str]]] = [{} for _ in range(n)]
-    # Структурный контекст на транзакцию: {pattern_key: (bonus_points, role_label, reason)}
     struct_per_tx: List[Dict[str, Tuple[float, str, str]]] = [{} for _ in range(n)]
 
     def add_signal(idx: int, key: str, weight: float, reason: str) -> None:
@@ -468,7 +466,6 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 
     global_median = float(work["amount"].median()) if n > 0 else 0.0
 
-    # Известный возраст счёта (никогда не подменяем NaN нулём)
     known_age: Dict[str, float] = (
         work.dropna(subset=["sender_account_age_days"])
         .groupby("sender_account")["sender_account_age_days"]
@@ -539,7 +536,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     f"Счёт впервые появился в данных в пределах {p['new_acc_hours']}ч и отправил крупную сумму.",
                 )
 
-    # --- Сигнал 5: Rapid Transit (сопоставление входящего и исходящего потоков за 60 мин) ---
+    # --- Сигнал 5: Rapid Transit ---
     transit_win = timedelta(minutes=p["transit_window_min"])
     incoming_by_acc: Dict[str, List[Tuple[pd.Timestamp, float, int]]] = {}
     for idx, row in work.iterrows():
@@ -557,23 +554,19 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
             amt_out = float(out_row["amount"])
             if amt_out <= 0:
                 continue
-            best_j: Optional[int] = None
             best_in_idx: Optional[int] = None
             best_diff = float("inf")
-            for j, (t_in, amt_in, in_idx) in enumerate(in_list):
+            for t_in, amt_in, in_idx in in_list:
                 if t_in > t_out:
                     break
-                if (t_out - t_in) > transit_win:
-                    continue
-                if in_idx in used_incoming_idx or amt_in <= 0:
+                if (t_out - t_in) > transit_win or in_idx in used_incoming_idx or amt_in <= 0:
                     continue
                 if amt_out >= amt_in * p["transit_min_ratio"]:
                     rel_diff = abs(amt_out - amt_in) / amt_in
                     if rel_diff < best_diff:
                         best_diff = rel_diff
-                        best_j = j
                         best_in_idx = in_idx
-            if best_j is not None and best_in_idx is not None:
+            if best_in_idx is not None:
                 used_incoming_idx.add(best_in_idx)
                 add_signal(
                     out_idx,
@@ -582,7 +575,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     f"Быстрый транзит: переведено >= {int(p['transit_min_ratio']*100)}% недавно полученной суммы за {p['transit_window_min']} мин.",
                 )
 
-    # --- Сигнал 6: Cycle Detection (A -> B -> C -> A + длинные циклы) ---
+    # --- Сигнал 6: Cycle Detection ---
     cycle_win = timedelta(hours=p["cycle_window_hours"])
     edges_by_sender: Dict[str, List[Tuple[pd.Timestamp, str, int]]] = {}
     for idx, row in work.iterrows():
@@ -645,7 +638,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
             "initial_amount": round(float(work.at[tx_idxs[0], "amount"]), 2),
         })
 
-    # --- Сигнал 7: Young Account (известный возраст <= 30 дней) + High Activity ---
+    # --- Сигнал 7: Young Account + High Activity ---
     young_win = timedelta(minutes=p["young_window_min"])
     for acc, grp in work.groupby("sender_account", sort=False):
         age = known_age.get(acc, np.nan)
@@ -669,7 +662,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                             f"Счёт с известным возрастом {int(age)} дн. (<= {p['young_age_days']}) совершил >= {p['young_min_count']} переводов за {p['young_window_min']} мин.",
                         )
 
-    # --- Алгоритм A: Multi-hop Pass-through (A -> B -> C -> D / E) ---
+    # --- Алгоритм A: Multi-hop Pass-through ---
     mh_win = timedelta(minutes=p["multihop_window_min"])
     seen_mh_sets: Set[Tuple[int, ...]] = set()
     for a, e1_list in edges_by_sender.items():
@@ -690,7 +683,6 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     if amt2 <= 0 or not (p["multihop_ratio_min"] <= amt3 / amt2 <= p["multihop_ratio_max"]):
                         continue
 
-                    # Собираем цепочку 3 прыжков (A->B->C->D) и при наличии — 4-й прыжок (A->B->C->D->E)
                     chain_accs = [a, b, c, d]
                     chain_idxs = [i1, i2, i3]
                     if p["multihop_max_depth"] >= 4:
@@ -707,8 +699,6 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     known_mid_ages = [known_age[m] for m in mid_accs if m in known_age and not pd.isna(known_age[m])]
                     young_mid_count = sum(1 for ag in known_mid_ages if ag <= p["young_age_days"])
 
-                    # Если возраст промежуточных счетов известен, проверяем порог молодых счетов;
-                    # если возраст неизвестен (NaN), не блокируем обнаружение цепочки и отражаем это в описании.
                     if len(known_mid_ages) > 0 and young_mid_count < p["multihop_min_young_interm"]:
                         continue
 
@@ -742,7 +732,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                             "initial_amount": round(amt1, 2),
                         })
 
-    # --- Алгоритм B: Suspicious Splitting (SRC -> HUB -> >= 3 уникальных получателей) ---
+    # --- Алгоритм B: Suspicious Splitting ---
     sp_win = timedelta(minutes=p["split_window_min"])
     seen_sp_sets: Set[Tuple[int, ...]] = set()
     for hub, in_list in incoming_by_acc.items():
@@ -757,7 +747,6 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 for (t_o, r_o, i_o) in out_list
                 if t_in <= t_o <= (t_in + sp_win) and r_o != hub
             ]
-            # Для каждого уникального получателя берём перевод с наибольшим соответствием суммы (или первый по времени)
             unique_recv: Dict[str, Tuple[pd.Timestamp, int, float]] = {}
             for t_o, r_o, i_o, a_o in cand:
                 if r_o not in unique_recv:
@@ -866,7 +855,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     except Exception as exc:
         ai_status = f"AI-модель пропущена из-за ошибки ({exc}) — расчёт продолжен по правилам и паттернам."
 
-    # --- Итоговый расчёт оценки риска с учётом графового контекста и пересечений ---
+    # --- Итоговый расчёт оценки риска ---
     risk_scores: List[int] = []
     risk_levels: List[str] = []
     risk_reasons: List[str] = []
@@ -885,7 +874,6 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
             raw_struct += float(caps["overlap_bonus"])
         s_bonus = min(float(caps["structure_bonus_max"]), raw_struct) if st_dict else 0.0
 
-        # Контекст связей: небольшой бонус, если операция связана со структурным паттерном или аномальным счётом
         ctx_bonus = 0.0
         if (b_score > 0 or s_bonus > 0) and (
             s_bonus > 0
@@ -926,8 +914,15 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     work["risk_reasons"] = risk_reasons
     work["risk_components"] = risk_components
 
-    # Возвращаем исходный порядок строк из CSV
-    result_df = work.sort_values("_orig_idx", kind="mergesort").drop(columns=["_orig_idx"]).reset_index(drop=True)
+    # Возвращаем исходный порядок строк из CSV и назначаем уникальный хешируемый _row_uid
+    result_df = (
+        work.sort_values("_orig_idx", kind="mergesort")
+        .drop(columns=["_orig_idx"])
+        .reset_index(drop=True)
+    )
+    if result_df.columns.duplicated().any():
+        result_df = result_df.loc[:, ~result_df.columns.duplicated(keep="first")].copy()
+    result_df["_row_uid"] = np.arange(len(result_df), dtype=np.int64)
 
     # --- Построение ориентированного графа транзакций ---
     G = nx.DiGraph()
@@ -946,7 +941,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
         else:
             G.add_edge(s, r, weight=round(amt, 2), count=1, max_risk=r_sc)
 
-    # --- Community Detection (Louvain -> Greedy Modularity fallback) ---
+    # --- Community Detection ---
     undirected = G.to_undirected()
     community_map: Dict[str, int] = {}
     community_algo = "Louvain"
@@ -964,7 +959,6 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 community_map[node] = c_id
                 assigned.add(node)
 
-        # Изолированные узлы получают отдельный кластер ID
         next_c_id = len(comms) + 1
         for node in sorted(undirected.nodes()):
             if node not in assigned:
@@ -975,31 +969,44 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
         for idx_n, node in enumerate(sorted(undirected.nodes()), start=1):
             community_map[node] = idx_n
 
-    # --- Агрегация по счетам (70% max + 30% mean) ---
+    # --- Агрегация по счетам (70% max + 30% mean) с безопасным _row_uid ---
     acc_records = []
-    sent_grp = result_df.groupby("sender_account")
-    recv_grp = result_df.groupby("receiver_account")
+    sent_grp = result_df.groupby("sender_account", sort=False)
+    recv_grp = result_df.groupby("receiver_account", sort=False)
+    empty_template = result_df.iloc[0:0].copy()
 
     pattern_tx_id_set: Set[str] = set()
     for pat in detected_patterns:
         pattern_tx_id_set.update(pat["tx_ids"])
 
     for acc in all_accounts:
-        s_df = sent_grp.get_group(acc) if acc in sent_grp.groups else result_df.iloc[0:0]
-        r_df = recv_grp.get_group(acc) if acc in recv_grp.groups else result_df.iloc[0:0]
-        rel = pd.concat([s_df, r_df], ignore_index=True).drop_duplicates(subset=["_row_uid"] if "_row_uid" in result_df.columns else None)
+        s_df = sent_grp.get_group(acc) if acc in sent_grp.groups else empty_template
+        r_df = recv_grp.get_group(acc) if acc in recv_grp.groups else empty_template
+
+        if len(s_df) == 0 and len(r_df) == 0:
+            rel = empty_template
+        elif len(s_df) == 0:
+            rel = r_df.drop_duplicates(subset=["_row_uid"], keep="first")
+        elif len(r_df) == 0:
+            rel = s_df.drop_duplicates(subset=["_row_uid"], keep="first")
+        else:
+            rel = pd.concat([s_df, r_df], axis=0, ignore_index=True).drop_duplicates(
+                subset=["_row_uid"], keep="first"
+            )
 
         if len(rel) > 0:
-            acc_risk = int(round(min(100.0, 0.7 * float(rel["risk_score"].max()) + 0.3 * float(rel["risk_score"].mean()))))
+            rel_scores = pd.to_numeric(rel["risk_score"], errors="coerce").fillna(0.0)
+            acc_risk = int(round(min(100.0, 0.7 * float(rel_scores.max()) + 0.3 * float(rel_scores.mean()))))
         else:
             acc_risk = 0
 
         counterparties = set(s_df["receiver_account"]).union(set(r_df["sender_account"]))
         all_sigs: Set[str] = set()
         for comp in rel["risk_components"]:
-            all_sigs.update(comp.keys())
+            if isinstance(comp, dict):
+                all_sigs.update(comp.keys())
 
-        in_patterns = bool(set(rel["transaction_id"]).intersection(pattern_tx_id_set))
+        in_patterns = bool(set(rel["transaction_id"]).intersection(pattern_tx_id_set)) if len(rel) > 0 else False
         real_age = known_age.get(acc, np.nan)
 
         acc_records.append({
@@ -1026,12 +1033,15 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
         .reset_index(drop=True)
     )
 
+    clean_result_df = result_df.drop(columns=["_row_uid"]).reset_index(drop=True)
+
     # --- Таблица сообществ ---
     comm_records = []
     for c_id, grp in accounts_df.groupby("community_id"):
         comm_acc_set = set(grp["account"])
-        comm_tx = result_df[
-            result_df["sender_account"].isin(comm_acc_set) | result_df["receiver_account"].isin(comm_acc_set)
+        comm_tx = clean_result_df[
+            clean_result_df["sender_account"].isin(comm_acc_set)
+            | clean_result_df["receiver_account"].isin(comm_acc_set)
         ]
         comm_records.append({
             "community_id": int(c_id),
@@ -1062,7 +1072,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     )
 
     return {
-        "transactions_df": result_df,
+        "transactions_df": clean_result_df,
         "accounts_df": accounts_df,
         "communities_df": communities_df,
         "patterns_df": patterns_df,
@@ -1079,7 +1089,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 # 5. ВИЗУАЛИЗАЦИЯ ГРАФА (ВЕСЬ ГРАФ / ОКРЕСТНОСТЬ ДО 2 ШАГОВ)
 # =============================================================================
 def _build_ego_2hop_subgraph(G: nx.DiGraph, center_node: str) -> nx.DiGraph:
-    """Формирует направленный подграф окрестности счёта до 2 шагов (входящие и исходящие)."""
+    """Формирует направленный подграф окрестности счёта до 2 шагов."""
     if center_node not in G:
         return nx.DiGraph()
 
@@ -1106,7 +1116,7 @@ def build_graph_figure(
     focus_account: Optional[str] = None,
     max_nodes_full: int = 150,
 ) -> Tuple[go.Figure, str]:
-    """Строит интерактивный сетевой граф в Plotly с сохранением направленности и предупреждениями."""
+    """Строит интерактивный сетевой граф в Plotly с сохранением направленности."""
     if G.number_of_nodes() == 0:
         return go.Figure(), "Граф пуст."
 
@@ -1115,7 +1125,10 @@ def build_graph_figure(
         sub_g = _build_ego_2hop_subgraph(G, focus_account)
         if sub_g.number_of_nodes() == 0:
             return go.Figure(), f"Счёт {focus_account} не найден в графе."
-        warning_msg = f"Режим окрестности (до 2 шагов) вокруг счёта {focus_account}: {sub_g.number_of_nodes()} узлов, {sub_g.number_of_edges()} направленных связей."
+        warning_msg = (
+            f"Режим окрестности (до 2 шагов) вокруг счёта {focus_account}: "
+            f"{sub_g.number_of_nodes()} узлов, {sub_g.number_of_edges()} направленных связей."
+        )
     else:
         if G.number_of_nodes() > max_nodes_full:
             ranked_nodes = sorted(
@@ -1130,7 +1143,10 @@ def build_graph_figure(
             )
         else:
             sub_g = G.copy()
-            warning_msg = f"Отображён полный граф: {sub_g.number_of_nodes()} узлов, {sub_g.number_of_edges()} направленных связей."
+            warning_msg = (
+                f"Отображён полный граф: {sub_g.number_of_nodes()} узлов, "
+                f"{sub_g.number_of_edges()} направленных связей."
+            )
 
     pos = nx.spring_layout(sub_g, seed=42, k=1.35 / max(1.0, np.sqrt(max(sub_g.number_of_nodes(), 1))))
 
@@ -1148,16 +1164,11 @@ def build_graph_figure(
         edge_x.extend([x0, x1, None])
         edge_y.extend([y0, y1, None])
 
-        # Точка направления ближе к получателю
-        ax = x0 + 0.78 * (x1 - x0)
-        ay = y0 + 0.78 * (y1 - y0)
-        arrow_x.append(ax)
-        arrow_y.append(ay)
+        arrow_x.append(x0 + 0.78 * (x1 - x0))
+        arrow_y.append(y0 + 0.78 * (y1 - y0))
 
-        mx = 0.5 * (x0 + x1)
-        my = 0.5 * (y0 + y1)
-        edge_hover_x.append(mx)
-        edge_hover_y.append(my)
+        edge_hover_x.append(0.5 * (x0 + x1))
+        edge_hover_y.append(0.5 * (y0 + y1))
         edge_hover_text.append(
             f"{u} → {v}<br>"
             f"Операций: {data.get('count', 1)}<br>"
@@ -1307,7 +1318,6 @@ acc_df: pd.DataFrame = analysis["accounts_df"]
 comm_df: pd.DataFrame = analysis["communities_df"]
 pat_df: pd.DataFrame = analysis["patterns_df"]
 
-# Применение фильтров и поиска к транзакциям
 filtered_tx = tx_df.copy()
 if risk_filter:
     filtered_tx = filtered_tx[filtered_tx["risk_level"].isin(risk_filter)]
@@ -1415,7 +1425,7 @@ with tabs[0]:
         hide_index=True,
     )
 
-# --- 2. DATA (ПОЛНАЯ ТАБЛИЦА ТРАНЗАКЦИЙ) ---
+# --- 2. DATA ---
 with tabs[1]:
     st.subheader("Полная таблица транзакций")
     st.caption(
