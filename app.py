@@ -718,23 +718,14 @@ with st.sidebar:
     st.markdown("*\"Follow the money. Reveal the network. Protect the people.\"*")
     st.divider()
 
-    data_source = st.radio(
-        "Источник данных",
-        ["Загрузить CSV", "Демо-набор (1000 транзакций)"],
-        index=0,
-    )
-    uploaded_file = None
+    st.markdown("**Источник данных**")
+    uploaded_file = st.file_uploader("Загрузите файл транзакций (.csv)", type=["csv"])
     raw_bytes = None
     file_name = ""
 
-    if data_source == "Загрузить CSV":
-        uploaded_file = st.file_uploader("Загрузите файл транзакций (.csv)", type=["csv"])
-        if uploaded_file is not None:
-            raw_bytes = uploaded_file.getvalue()
-            file_name = uploaded_file.name
-    else:
-        raw_bytes = generate_demo_csv()
-        file_name = "demo_trace_1000.csv"
+    if uploaded_file is not None:
+        raw_bytes = uploaded_file.getvalue()
+        file_name = uploaded_file.name
 
     st.divider()
     page = st.radio(
@@ -760,7 +751,7 @@ if raw_bytes is None:
         "дополнительной проверки, а не доказательство мошенничества.</div>",
         unsafe_allow_html=True,
     )
-    st.info("Загрузите CSV-файл в боковой панели или переключитесь на «Демо-набор (1000 транзакций)».")
+    st.info("Загрузите CSV-файл в боковой панели для запуска анализа.")
     st.stop()
 
 file_hash = compute_sha256(raw_bytes)
