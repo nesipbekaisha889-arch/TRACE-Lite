@@ -1,6 +1,5 @@
 from pathlib import Path
 from io import BytesIO
-from itertools import product
 import re
 import pandas as pd
 import numpy as np
@@ -337,13 +336,15 @@ def detect_communities(df):
     }
 
 
-def make_graph(df, focus, hops=2):
+def make_graph(df, focus=None, hops=2, full_network=False):
     graph = nx.DiGraph()
     for _, row in df.iterrows():
         s, r = row["_sender"], row["_receiver"]
         if not s or not r:
             continue
         graph.add_edge(s, r, weight=float(row["_amount"]), risk=int(row["_score"]))
+    if full_network:
+        return graph, set(graph.nodes())
     if focus not in graph:
         return graph, set()
     undirected = graph.to_undirected()
@@ -375,7 +376,7 @@ def graph_figure(graph, account_scores, focus):
         x, y = pos[node]
         score = account_scores.get(node, 0)
         node_x.append(x); node_y.append(y)
-        colors.append("#ef5350" if score >= 70 else "#f5b942" if score >= 40 else "#42b883")
+        colors.append("#f5b942" if score >= 70 else "#ef5350" if score >= 40 else "#42b883")
         sizes.append(28 if node == focus else 18)
         labels.append(str(node))
         hover.append(f"Счёт: {node}<br>Риск: {score}/100<br>Уровень: {risk_level(score)}")
@@ -412,7 +413,7 @@ def graph_figure(graph, account_scores, focus):
           plot_bgcolor="rgba(0,0,0,0)",
           xaxis=dict(visible=False),
           yaxis=dict(visible=False),
-          height=570,
+          height=850,
           annotations=arrows
     ) 
     return fig
@@ -567,7 +568,7 @@ tab_data, tab_risk, tab_graph, tab_communities = st.tabs([
 
 with tab_data:
     st.subheader("Загруженные транзакции")
-    st.caption("Первые 500 строк показаны в таблице; анализ выполняется по всему файлу.")
+    st.caption(f"В таблице показаны все {len(df):,} транзакций; анализ выполнен по всему файлу.")
     view = pd.DataFrame({
         "transaction_id": df["_txid"],
         "sender": df["_sender"],
@@ -579,7 +580,7 @@ with tab_data:
         "ai_anomaly": df["_ai_anomaly"],
         "ai_score": df["_ai_score"]
     })
-    st.dataframe(view.head(500), use_container_width=True, hide_index=True)
+    st.dataframe(view, use_container_width=True, hide_index=True)
     st.download_button("Скачать обработанные данные", view.to_csv(index=False).encode("utf-8-sig"),
                        "transactions_analysis.csv", "text/csv")
 
@@ -665,16 +666,46 @@ with tab_risk:
 
 with tab_graph:
     st.subheader("Граф связей между счетами")
+    graph_mode = st.radio(
+        "Режим отображения",
+        ["Локальный граф", "Вся сеть"],
+        horizontal=True,
+        key="graph_mode"
+    )
+
     choices = sorted(set(df["_sender"]) | set(df["_receiver"]))
-    default = choices[0] if choices else None
-    focus = st.selectbox("Выберите счёт для исследования", choices, index=0 if choices else None)
+    focus = st.selectbox(
+        "Выберите счёт для исследования",
+        choices,
+        index=0 if choices else None,
+        key="graph_focus"
+    )
+
+    if graph_mode == "Вся сеть":
+        network_graph, nodes = make_graph(df, full_network=True)
+        st.caption(
+            f"Показана вся сеть: {len(nodes):,} счетов и "
+            f"{network_graph.number_of_edges():,} направленных связей."
+        )
+        fig = graph_figure(network_graph, account_scores, focus)
+    elif focus:
+        network_graph, nodes = make_graph(df, focus, hops=2)
+        st.caption(
+            f"Показаны выбранный счёт и его соседи на расстоянии до 2 шагов. "
+            f"Узлов: {len(nodes):,}."
+        )
+        fig = graph_figure(network_graph, account_scores, focus)
+    else:
+        network_graph, nodes, fig = None, set(), None
+
+    if fig:
+        st.plotly_chart(fig, use_container_width=True)
+    st.caption(
+        "Жёлтый — высокий риск; красный — средний; зелёный — низкий. "
+        "Стрелки показывают направление переводов."
+    )
+
     if focus:
-        subgraph, nodes = make_graph(df, focus, hops=2)
-        st.caption(f"Показаны выбранный счёт и его соседи на расстоянии до 2 шагов. Узлов: {len(nodes)}.")
-        fig = graph_figure(subgraph, account_scores, focus)
-        if fig:
-            st.plotly_chart(fig, use_container_width=True)
-        st.caption("Красный — высокий риск; жёлтый — средний; зелёный — низкий. Стрелки показывают направление переводов.")
         community_id = community_map.get(focus)
         if community_id is not None:
             members = sorted(
@@ -685,20 +716,31 @@ with tab_graph:
                 f"Выбранный счёт относится к сообществу №{community_id}. "
                 f"Связанных счетов в группе: {len(members)}."
             )
-        # Find and show a simple intermediary path from focus to another account.
+
+        # Find a directed path with at least one intermediary.
+        path_graph = network_graph
         paths = []
-        for target in subgraph.nodes:
-            if target != focus and nx.has_path(subgraph, focus, target):
+        if path_graph is not None and focus in path_graph:
+            for target in path_graph.nodes:
+                if target == focus:
+                    continue
                 try:
-                    p = nx.shortest_path(subgraph, focus, target)
-                    if len(p) >= 3:
-                        paths.append(p)
-                except nx.NetworkXNoPath:
-                    pass
+                    path = nx.shortest_path(path_graph, focus, target)
+                    if len(path) >= 3:
+                        paths.append(path)
+                except (nx.NetworkXNoPath, nx.NodeNotFound):
+                    continue
+
         if paths:
-            st.write("Пример цепочки посредников: " + " → ".join(paths[0]))
+            paths.sort(key=lambda p: (len(p), " → ".join(map(str, p))))
+            st.markdown("#### Пример цепочки переводов через посредника")
+            for path in paths[:5]:
+                st.write(" → ".join(map(str, path)))
         else:
-            st.write("В выбранном фрагменте графа цепочка из двух и более переводов не найдена.")
+            st.write(
+                "В выбранном режиме не найдена направленная цепочка "
+                "из двух и более переводов от выбранного счёта."
+            )
 
 with tab_communities:
     st.subheader("Автоматически найденные сообщества счетов")
@@ -745,10 +787,10 @@ with st.expander("Технологический стек"):
     - **scikit-learn (Isolation Forest)** — поиск необычных сочетаний признаков без готовой разметки.
     - **NetworkX** — граф переводов и поиск сообществ Louvain.
     - **Plotly** — интерактивная визуализация графа.
-    - **Streamlit** — интерфейс и загрузка файлов без отдельного frontend/backend.
-    - **GitHub + Streamlit Community Cloud** — хранение кода и публикация демо.
-
-    Neo4j, PostgreSQL, FastAPI и Docker не требуются для текущего прототипа.
+    - **Streamlit** — веб-интерфейс и загрузка файлов.
+    - **ReportLab** — создание PDF-отчётов.
+    - **GitHub** — хранение исходного кода.
+    - **Streamlit Community Cloud** — публикация веб-приложения.
     """)
 
 st.divider()
@@ -770,7 +812,7 @@ with st.expander("Правила риска и собственный призн
     - Новый счёт отправляет крупную сумму в первые 24 часа наблюдения: +12.
     - Быстрая пересылка почти всей недавно полученной суммы: +20.
     - **Собственный признак:** операция входит в замкнутую цепочку A → B → C → A за 24 часа: +20.
-    - **AI Isolation Forest:** ищет необычные сочетания суммы, времени, частоты, числа получателей и возраста счёта; добавляет +10…+20 только отмеченным аномалиям.
+    - **AI Isolation Forest:** ищет необычные сочетания суммы, времени, частоты, числа получателей и возраста счёта; добавляет +20 только отмеченным аномалиям.
 
     Isolation Forest обучается на текущем загруженном CSV без готовых меток мошенничества. Это unsupervised anomaly detection, а не доказательство мошенничества. На маленьких или однотипных файлах результат может быть нестабильным; проверяйте ложные срабатывания.
 
