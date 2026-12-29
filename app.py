@@ -671,7 +671,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 
             matched_senders = set(matches.keys())
 
-           return_rows = [
+            return_rows = [
                (idx, row)
                for idx, row in window_rows
                if (
