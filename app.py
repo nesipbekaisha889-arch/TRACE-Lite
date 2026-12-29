@@ -742,6 +742,41 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 "tx_ids": involved_ids,
             })
    
+    # --- Фильтр массовых выплат ---
+    batch_payout_accounts = set()
+    batch_window = timedelta(minutes=60)
+
+    for acc, grp in work.groupby("sender_account", sort=False):
+        grp = grp.sort_values("timestamp")
+
+        left = 0
+
+        for right in range(len(grp)):
+            while (
+                grp["timestamp"].iloc[right]
+                - grp["timestamp"].iloc[left]
+                > batch_window
+            ):
+                left += 1
+
+            window_grp = grp.iloc[left:right + 1]
+
+            if (
+                window_grp["receiver_account"].nunique() >= 10
+                and len(window_grp) >= 10
+            ):
+                mean_amount = window_grp["amount"].mean()
+
+                if mean_amount > 0:
+                    cv = (
+                        window_grp["amount"].std(ddof=0)
+                        / mean_amount
+                    )
+
+                    if cv <= 0.8:
+                        batch_payout_accounts.add(acc)
+                        break
+
 
     # --- Сигнал 8: AI Anomaly Detection (Isolation Forest по поведению счетов) ---
     all_accounts = sorted(set(work["sender_account"]).union(set(work["receiver_account"])))
@@ -912,6 +947,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
         "ai_anomalies": len(ai_anomalous_accounts),
         "multihop_chains": multihop_chains,
         "splitting_chains": splitting_chains,
+        "fan_in_chains": fan_in_chains,
         "cycles_count": len(detected_cycles),
         "has_age": has_age_col,
     }
