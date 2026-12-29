@@ -471,6 +471,7 @@ tab_data, tab_risk, tab_graph = st.tabs(["📁 Данные", "⚠️ Риски
 
 with tab_data:
     st.subheader("Загруженные транзакции")
+
     view = pd.DataFrame({
         "transaction_id": df["_txid"],
         "sender": df["_sender"],
@@ -482,18 +483,19 @@ with tab_data:
     })
 
     st.caption(f"Все {len(view):,} транзакции показаны; анализ выполняется по всему файлу.")
-    st.dataframe(view, use_container_width=True, hide_index=True)
-        "transaction_id": df["_txid"],
-        "sender": df["_sender"],
-        "receiver": df["_receiver"],
-        "amount": df["_amount"],
-        "timestamp": df["_time"].astype(str),
-        "risk_score": df["_score"],
-        "risk_level": df["_level"]
-    })
-    st.dataframe(view, use_container_width=True, hide_index=True)
-    st.download_button("Скачать обработанные данные", view.to_csv(index=False).encode("utf-8-sig"),
-                       "transactions_analysis.csv", "text/csv")
+
+    st.dataframe(
+        view,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.download_button(
+        "Скачать обработанные данные",
+        view.to_csv(index=False).encode("utf-8-sig"),
+        "transactions_analyzed.csv",
+        "text/csv"
+    )
 
 with tab_risk:
     st.subheader("Подозрительные операции")
