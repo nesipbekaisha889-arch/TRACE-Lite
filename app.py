@@ -575,8 +575,13 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 1 for r_o in unique_recv.keys()
                 if not pd.isna(known_age.get(r_o, np.nan)) and known_age[r_o] <= p["young_age_days"]
             )
-            has_age_info = any(not pd.isna(known_age.get(r_o, np.nan)) for r_o in unique_recv.keys())
-            if has_age_info and young_out < p["split_min_young_out"]:
+             known_recipients = [
+                r_o for r_o in unique_recv.keys()
+                if not pd.isna(known_age.get(r_o, np.nan))
+            ]
+
+            # Если возраст получателей известен, проверяем минимум молодых счетов
+            if known_recipients and young_out < p["split_min_young_out"]:
                 continue
             reason_sp = f"Splitting: счёт {hub} распределил {total_out/amt_in*100:.0f}% входящей суммы между {len(unique_recv)} получателями за 60 мин."
             add_signal(in_idx, "splitting", w["splitting"], reason_sp)
