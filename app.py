@@ -39,6 +39,7 @@ CONFIG = {
         "ai_anomaly_max": 20,       # Сигнал 8 (максимум)
         "multi_hop": 38,            # Алгоритм A
         "splitting": 35,            # Алгоритм B
+        "extreme_amount": 22,       # Алгоритм C 
     },
     # Параметры алгоритмов
     "params": {
@@ -345,21 +346,47 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                         "Обнаружено 3 или более исходящих переводов за 10 минут.",
                     )
 
-    # --- Сигнал 4: Новый счёт (впервые в данных) и крупный перевод ---
+    # --- Сигнал 4: Реально молодой счёт (возраст <= 30 дней) ---
     first_seen = pd.concat([
-        work[["sender_account", "timestamp"]].rename(columns={"sender_account": "acc"}),
-        work[["receiver_account", "timestamp"]].rename(columns={"receiver_account": "acc"}),
+        work[["sender_account", "timestamp"]].rename(
+            columns={"sender_account": "acc"}
+        ),
+        work[["receiver_account", "timestamp"]].rename(
+            columns={"receiver_account": "acc"}
+        ),
     ]).groupby("acc")["timestamp"].min()
-    first_seen_map = first_seen.to_dict()
+
     new_acc_win = timedelta(hours=p["new_acc_hours"])
+
     for idx, row in work.iterrows():
-        t0 = first_seen_map.get(row["sender_account"])
-        if t0 is not None and (row["timestamp"] - t0) <= new_acc_win:
-            if global_median > 0 and row["amount"] >= global_median * p["new_acc_median_mult"]:
-                add_signal(
-                    idx, "new_account_large", w["new_account_large"],
-                    "Новый счёт отправляет крупную сумму в первые 24 часа наблюдения.",
-                )
+        account = row["sender_account"]
+        age = known_age.get(account, np.nan)
+
+        # Неизвестный возраст или старый счёт — не новый
+        if pd.isna(age) or age > p["young_age_days"]:
+            continue
+
+        first_seen_time = first_seen.get(account)
+
+        if first_seen_time is None:
+            continue
+
+        # Проверяем первые 24 часа наблюдения,
+        # но только для действительно молодых счетов
+        if (
+            timedelta(0) <= row["timestamp"] - first_seen_time
+            <= new_acc_win
+            and global_median > 0
+            and row["amount"] >= global_median * p["new_acc_median_mult"]
+        ):
+            add_signal(
+                idx,
+                "new_account_large",
+                w["new_account_large"],
+                f"Молодой счёт (возраст {age:.0f} дней) "
+                "отправляет крупную сумму в первые 24 часа наблюдения."
+            )
+
 
     # --- Сигнал 5: Быстрый транзит средств (FIFO без повторного использования) ---
     transit_win = timedelta(minutes=p["transit_window_min"])
