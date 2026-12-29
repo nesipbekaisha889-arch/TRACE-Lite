@@ -88,14 +88,15 @@ def analyze(raw, cols):
         indexes = df.index[mask.fillna(False)]
         df.loc[indexes, "_score"] += points
         for i in indexes:
-            if len(df.at[i, "_reasons"]) < 3:
+            if len(df.at[i, "_reasons"]) < 5:
                 df.at[i, "_reasons"].append(reason(i))
 
     # 1) Amount unusually high compared with the sender's typical transfer.
     sender_median = df.groupby("_sender")["_amount"].transform("median")
     sender_count = df.groupby("_sender")["_amount"].transform("count")
     amount_ratio = df["_amount"] / sender_median.replace(0, np.nan)
-    add_signal((sender_count >= 3) & (amount_ratio >= 5), 22,
+    amount_spike_mask = ((sender_count >= 3) & (amount_ratio >= 5)).fillna(False)
+    add_signal(amount_spike_mask, 22,
                lambda i: f"Сумма примерно в {amount_ratio.loc[i]:.1f} раза выше медианы отправителя")
 
     # 2) Night-time transaction (weak signal, never enough by itself).
@@ -142,6 +143,7 @@ def analyze(raw, cols):
         if later and any(amt > 0 and row["_amount"] >= 0.8 * amt for amt in later):
             transit_mask.loc[idx] = True
             transit_reason[idx] = "Счёт быстро пересылает дальше почти всю недавно полученную сумму"
+    df["_transit_signal"] = transit_mask
     add_signal(transit_mask, 20, lambda i: transit_reason.get(i, "Быстрый транзит средств"))
 
     # 6) Own feature: a time-bounded 3-account circular route A->B->C->A.
@@ -227,7 +229,7 @@ def analyze(raw, cols):
                 df.loc[anomaly_mask, "_ai_score"] = 20
                 df.loc[anomaly_mask, "_ai_anomaly"] = True
                 for i in df.index[anomaly_mask]:
-                    if len(df.at[i, "_reasons"]) < 3:
+                    if len(df.at[i, "_reasons"]) < 5:
                         df.at[i, "_reasons"].append(
                             "AI Isolation Forest: необычная активность транзакции/счёта (+20)"
                         )
@@ -241,9 +243,35 @@ def analyze(raw, cols):
     else:
         ai_status = "Для Isolation Forest нужно минимум 10 транзакций в загруженном файле"
 
+    # Combined-signal escalation: strong patterns should not remain Medium
+    # merely because several independent indicators are each moderately weighted.
+    compound_flow = amount_spike_mask & df["_transit_signal"] & cycle_mask
+    compound_burst = (
+        amount_spike_mask
+        & (df["_rapid_count"] >= 3)
+        & df["_ai_anomaly"]
+    )
+    compound_bonus = np.select(
+        [compound_flow, compound_burst],
+        [15, 10],
+        default=0
+    ).astype(int)
+    df["_score"] += compound_bonus
+
+    for i in df.index[compound_flow]:
+        if len(df.at[i, "_reasons"]) < 5:
+            df.at[i, "_reasons"].append(
+                "Комбинация сильных сигналов: аномальная сумма + быстрый транзит + замкнутый маршрут (+15)"
+            )
+    for i in df.index[compound_burst & ~compound_flow]:
+        if len(df.at[i, "_reasons"]) < 5:
+            df.at[i, "_reasons"].append(
+                "Комбинация сигналов: аномальная сумма + серия быстрых переводов + AI anomaly (+10)"
+            )
+
     df["_score"] = df["_score"].clip(0, 100).astype(int)
     df["_level"] = df["_score"].map(risk_level)
-    df["_explanation"] = df["_reasons"].apply(lambda x: "; ".join(x[:3]) if x else "Сильные сигналы риска не обнаружены")
+    df["_explanation"] = df["_reasons"].apply(lambda x: "; ".join(x[:5]) if x else "Сильные сигналы риска не обнаружены")
 
        # Account risk analysis
     account_scores = {}
