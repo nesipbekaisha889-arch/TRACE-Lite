@@ -671,11 +671,16 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 
             matched_senders = set(matches.keys())
 
-            return_rows = [
-                (idx, row)
-                for idx, row in window_rows
-                if row["sender_account"] in matched_senders
-            ]
+           return_rows = [
+               (idx, row)
+               for idx, row in window_rows
+               if (
+                   row["sender_account"] in matched_senders
+                   and row["timestamp"] >= matches[
+                       row["sender_account"]
+                   ][0]
+               )
+          ]
 
             # Суммы первоначального распределения и обратного сбора
             upstream_total = sum(
@@ -713,7 +718,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 add_signal(
                     in_idx,
                     "fan_out_in",
-                    45,
+                    w["fan_out_in"],
                     reason_fi
                 )
                 involved_ids.append(
@@ -725,7 +730,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 add_signal(
                     return_idx,
                     "fan_out_in",
-                    45,
+                    w["fan_out_in"],
                     reason_fi
                 )
                 involved_ids.append(
