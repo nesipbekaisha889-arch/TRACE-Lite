@@ -37,7 +37,7 @@ CONFIG = {
         "cycle_3": 20,              # Сигнал 6
         "young_high_activity": 30,  # Сигнал 7
         "ai_anomaly_max": 20,       # Сигнал 8 (максимум)
-        "multi_hop": 35,            # Алгоритм A
+        "multi_hop": 38,            # Алгоритм A
         "splitting": 35,            # Алгоритм B
     },
     # Параметры алгоритмов
