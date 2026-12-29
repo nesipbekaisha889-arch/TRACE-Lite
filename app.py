@@ -529,7 +529,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     if not (p["multihop_ratio_min"] <= amt3 / amt2 <= p["multihop_ratio_max"]):
                         continue
                     # Проверка возраста минимум 2 промежуточных счетов (b, c)
-                                        known_mid = [
+                    known_mid = [
                         acc_mid for acc_mid in (b, c)
                         if not pd.isna(known_age.get(acc_mid, np.nan))
                     ]
