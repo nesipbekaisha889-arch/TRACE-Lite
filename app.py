@@ -310,9 +310,9 @@ def generate_demo_csv() -> bytes:
     # Suspicious Splitting: SRC -> HUB -> {OUT1, OUT2, OUT3}
     t_sp = base_time + timedelta(days=4, hours=2)  # ночное время
     rows.append([f"TX{tx_counter:05d}", "ACC_SP_SRC", "ACC_SP_HUB", 210000.0, t_sp.isoformat(), "P2P Card", "Almaty", 200]); tx_counter += 1
-    rows.append([f"TX{tx_counter:05d}", "ACC_SP_HUB", "ACC_SP_O1", 68000.0, (t_sp + timedelta(minutes=12)).isoformat(), "P2P Card", "Almaty", 8]); tx_counter += 1
-    rows.append([f"TX{tx_counter:05d}", "ACC_SP_HUB", "ACC_SP_O2", 65000.0, (t_sp + timedelta(minutes=24)).isoformat(), "P2P Card", "Almaty", 14]); tx_counter += 1
-    rows.append([f"TX{tx_counter:05d}", "ACC_SP_HUB", "ACC_SP_O3", 62000.0, (t_sp + timedelta(minutes=36)).isoformat(), "P2P Card", "Almaty", 19]); tx_counter += 1
+    rows.append([f"TX{tx_counter:05d}", "ACC_SP_HUB", "ACC_SP_O1", 68000.0, (t_sp + timedelta(minutes=12)).isoformat(), "P2P Card", "Almaty", np.nan]); tx_counter += 1
+    rows.append([f"TX{tx_counter:05d}", "ACC_SP_HUB", "ACC_SP_O2", 65000.0, (t_sp + timedelta(minutes=24)).isoformat(), "P2P Card", "Almaty", np.nan]); tx_counter += 1
+    rows.append([f"TX{tx_counter:05d}", "ACC_SP_HUB", "ACC_SP_O3", 62000.0, (t_sp + timedelta(minutes=36)).isoformat(), "P2P Card", "Almaty", np.nan]); tx_counter += 1
 
     # Добиваем до ровно 1000 строк обычными операциями
     while len(rows) < 1000:
