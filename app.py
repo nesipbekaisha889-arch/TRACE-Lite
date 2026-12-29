@@ -529,11 +529,20 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     if not (p["multihop_ratio_min"] <= amt3 / amt2 <= p["multihop_ratio_max"]):
                         continue
                     # Проверка возраста минимум 2 промежуточных счетов (b, c)
+                                        known_mid = [
+                        acc_mid for acc_mid in (b, c)
+                        if not pd.isna(known_age.get(acc_mid, np.nan))
+                    ]
+
                     young_count = sum(
-                        1 for acc_mid in (b, c)
-                        if not pd.isna(known_age.get(acc_mid, np.nan)) and known_age[acc_mid] <= p["young_age_days"]
+                        known_age[acc_mid] <= p["young_age_days"]
+                        for acc_mid in known_mid
                     )
-                    if young_count >= p["multihop_min_young_interm"]:
+
+                    if (
+                        len(known_mid) == 2
+                        and young_count >= p["multihop_min_young_interm"]
+                    ):
                         reason_mh = f"Multi-hop цепочка {a} → {b} → {c} → {d} в пределах 60 мин с сохранением 65–105% суммы."
                         for ix in (i1, i2, i3):
                             add_signal(ix, "multi_hop", w["multi_hop"], reason_mh)
