@@ -1,6 +1,5 @@
 import hashlib
 import io
-import json
 from datetime import timedelta
 from typing import Dict, List, Optional, Tuple
 
@@ -194,8 +193,6 @@ def normalize_columns(df: pd.DataFrame) -> Tuple[Optional[pd.DataFrame], List[st
         return None, missing, col_map
 
     renamed = df.rename(columns=col_map).copy()
-    if renamed.columns.duplicated().any():
-        renamed = renamed.loc[:, ~renamed.columns.duplicated(keep="first")].copy()
     return renamed, [], col_map
 
 
@@ -251,11 +248,11 @@ def preprocess_dataframe(raw_bytes: bytes) -> Tuple[Optional[pd.DataFrame], Opti
     # Проверка валидности обязательных полей и неотрицательности суммы
     valid_mask = (
         df["transaction_id"].ne("")
-        & df["transaction_id"].str.lower().ne("nan")
+        & df["transaction_id"].ne("nan")
         & df["sender_account"].ne("")
-        & df["sender_account"].str.lower().ne("nan")
+        & df["sender_account"].ne("nan")
         & df["receiver_account"].ne("")
-        & df["receiver_account"].str.lower().ne("nan")
+        & df["receiver_account"].ne("nan")
         & df["amount"].notna()
         & (df["amount"] >= 0)
         & df["timestamp"].notna()
@@ -269,13 +266,8 @@ def preprocess_dataframe(raw_bytes: bytes) -> Tuple[Optional[pd.DataFrame], Opti
     # Заполнение опциональных категориальных полей
     if "channel" in df_clean.columns:
         df_clean["channel"] = df_clean["channel"].fillna("Unknown").astype(str)
-    else:
-        df_clean["channel"] = "Unknown"
-
     if "city" in df_clean.columns:
         df_clean["city"] = df_clean["city"].fillna("Unknown").astype(str)
-    else:
-        df_clean["city"] = "Unknown"
 
     return df_clean, None, stats
 
@@ -355,15 +347,6 @@ def get_risk_level(score: float) -> str:
     return "High Risk"
 
 
-def format_badge(level: str, score: Optional[int] = None) -> str:
-    text = f"{level} · {score}" if score is not None else level
-    if level == "High Risk":
-        return f'<span class="risk-badge-high">{text}</span>'
-    if level == "Medium Risk":
-        return f'<span class="risk-badge-med">{text}</span>'
-    return f'<span class="risk-badge-low">{text}</span>'
-
-
 def run_trace_analysis(df: pd.DataFrame) -> Dict:
     """Выполняет полный анализ транзакций, счетов, AI-модели, паттернов, графа и сообществ."""
     p = CONFIG["params"]
@@ -372,6 +355,8 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     work = df.copy().sort_values("timestamp").reset_index(drop=True)
     n = len(work)
 
+    # Хранилища сигналов для защиты от двойного начисления
+    # Для каждой строки i: dict {signal_key: (weight, explanation)}
     signals_per_tx: List[Dict[str, Tuple[float, str]]] = [{} for _ in range(n)]
 
     def add_signal(idx: int, key: str, weight: float, reason: str):
@@ -380,6 +365,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 
     global_median = float(work["amount"].median()) if n > 0 else 0.0
 
+    # Индекс возраста счёта (только известные значения)
     known_age = (
         work.dropna(subset=["sender_account_age_days"])
         .groupby("sender_account")["sender_account_age_days"]
@@ -390,11 +376,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     # --- Сигнал 1: Необычно большая сумма ---
     sender_counts = work.groupby("sender_account")["amount"].transform("count")
     sender_medians = work.groupby("sender_account")["amount"].transform("median")
-    s1_mask = (
-        (sender_counts >= p["large_min_tx"])
-        & (work["amount"] >= sender_medians * p["large_median_mult"])
-        & (sender_medians > 0)
-    )
+    s1_mask = (sender_counts >= p["large_min_tx"]) & (work["amount"] >= sender_medians * p["large_median_mult"]) & (sender_medians > 0)
     for idx in work.index[s1_mask]:
         add_signal(
             idx, "unusually_large", w["unusually_large"],
@@ -409,6 +391,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 
     # --- Сигнал 3: Быстрые переводы (скользящее окно 10 мин, >= 3 исходящих) ---
     rapid_win = timedelta(minutes=p["rapid_window_min"])
+    ts_arr = work["timestamp"].values
     for _, grp in work.groupby("sender_account", sort=False):
         idxs = grp.index.to_list()
         if len(idxs) < p["rapid_min_count"]:
@@ -479,7 +462,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
         edges_by_sender.setdefault(row["sender_account"], []).append(
             (row["timestamp"], row["receiver_account"], idx)
         )
-    detected_patterns = []
+    detected_cycles = []
     for a, e1_list in edges_by_sender.items():
         for t1, b, i1 in e1_list:
             if b == a:
@@ -493,16 +476,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                         add_signal(i1, "cycle_3", w["cycle_3"], reason_cyc)
                         add_signal(i2, "cycle_3", w["cycle_3"], reason_cyc)
                         add_signal(i3, "cycle_3", w["cycle_3"], reason_cyc)
-                        detected_patterns.append({
-                            "type": "Cycle (A → B → C → A)",
-                            "path": f"{a} → {b} → {c} → {a}",
-                            "tx_ids": [
-                                work.at[i1, "transaction_id"],
-                                work.at[i2, "transaction_id"],
-                                work.at[i3, "transaction_id"],
-                            ],
-                            "amount_start": round(float(work.at[i1, "amount"]), 2),
-                        })
+                        detected_cycles.append((a, b, c, i1, i2, i3))
                         break
 
     # --- Сигнал 7: Молодой счёт (<=30 дней) и высокая активность за 1 час ---
@@ -529,6 +503,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 
     # --- Алгоритм A: Multi-hop Pass-through (A -> B -> C -> D) ---
     mh_win = timedelta(minutes=p["multihop_window_min"])
+    multihop_chains = []
     for a, e1_list in edges_by_sender.items():
         for t1, b, i1 in e1_list:
             amt1 = float(work.at[i1, "amount"])
@@ -544,8 +519,9 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     if t3 < t2 or (t3 - t1) > mh_win or d in (a, b, c):
                         continue
                     amt3 = float(work.at[i3, "amount"])
-                    if amt2 <= 0 or not (p["multihop_ratio_min"] <= amt3 / amt2 <= p["multihop_ratio_max"]):
+                    if not (p["multihop_ratio_min"] <= amt3 / amt2 <= p["multihop_ratio_max"]):
                         continue
+                    # Проверка возраста минимум 2 промежуточных счетов (b, c)
                     young_count = sum(
                         1 for acc_mid in (b, c)
                         if not pd.isna(known_age.get(acc_mid, np.nan)) and known_age[acc_mid] <= p["young_age_days"]
@@ -554,20 +530,17 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                         reason_mh = f"Multi-hop цепочка {a} → {b} → {c} → {d} в пределах 60 мин с сохранением 65–105% суммы."
                         for ix in (i1, i2, i3):
                             add_signal(ix, "multi_hop", w["multi_hop"], reason_mh)
-                        detected_patterns.append({
+                        multihop_chains.append({
                             "type": "Multi-hop Pass-through",
                             "path": f"{a} → {b} → {c} → {d}",
-                            "tx_ids": [
-                                work.at[i1, "transaction_id"],
-                                work.at[i2, "transaction_id"],
-                                work.at[i3, "transaction_id"],
-                            ],
-                            "amount_start": round(amt1, 2),
+                            "tx_ids": [work.at[i1, "transaction_id"], work.at[i2, "transaction_id"], work.at[i3, "transaction_id"]],
+                            "amount_start": amt1,
                         })
                         break
 
     # --- Алгоритм B: Suspicious Splitting (1 входящий -> >=3 уникальных получателей за 60 мин) ---
     sp_win = timedelta(minutes=p["split_window_min"])
+    splitting_chains = []
     for hub, in_list in incoming_by_acc.items():
         out_list = edges_by_sender.get(hub, [])
         if len(out_list) < p["split_min_receivers"]:
@@ -580,6 +553,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 for (t_o, r_o, i_o) in out_list
                 if t_in <= t_o <= (t_in + sp_win) and r_o != hub
             ]
+            # Берём уникальных получателей
             unique_recv: Dict[str, Tuple[pd.Timestamp, int, float]] = {}
             for t_o, r_o, i_o, a_o in cand:
                 if r_o not in unique_recv:
@@ -589,6 +563,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
             total_out = sum(v[2] for v in unique_recv.values())
             if not (p["split_ratio_min"] <= total_out / amt_in <= p["split_ratio_max"]):
                 continue
+            # Проверка молодых счетов получателей (если данные есть)
             young_out = sum(
                 1 for r_o in unique_recv.keys()
                 if not pd.isna(known_age.get(r_o, np.nan)) and known_age[r_o] <= p["young_age_days"]
@@ -596,20 +571,17 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
             has_age_info = any(not pd.isna(known_age.get(r_o, np.nan)) for r_o in unique_recv.keys())
             if has_age_info and young_out < p["split_min_young_out"]:
                 continue
-            reason_sp = (
-                f"Splitting: счёт {hub} распределил {total_out/amt_in*100:.0f}% входящей суммы "
-                f"между {len(unique_recv)} получателями за 60 мин."
-            )
+            reason_sp = f"Splitting: счёт {hub} распределил {total_out/amt_in*100:.0f}% входящей суммы между {len(unique_recv)} получателями за 60 мин."
             add_signal(in_idx, "splitting", w["splitting"], reason_sp)
             out_tx_ids = [work.at[in_idx, "transaction_id"]]
             for _, i_o, _ in unique_recv.values():
                 add_signal(i_o, "splitting", w["splitting"], reason_sp)
                 out_tx_ids.append(work.at[i_o, "transaction_id"])
-            detected_patterns.append({
+            splitting_chains.append({
                 "type": "Suspicious Splitting",
                 "path": f"{hub} → {len(unique_recv)} получателей",
                 "tx_ids": out_tx_ids,
-                "amount_start": round(amt_in, 2),
+                "amount_start": amt_in,
             })
 
     # --- Сигнал 8: AI Anomaly Detection (Isolation Forest по поведению счетов) ---
@@ -632,7 +604,7 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 
     ai_status = "OK"
     ai_anomalous_accounts = set()
-    ai_score_map: Dict[str, float] = {a: 0.0 for a in all_accounts}
+    ai_score_map: Dict[str, float] = {}
     try:
         if len(acc_features) >= 5:
             feat_cols = ["out_count", "out_sum", "unique_receivers", "in_count"]
@@ -675,18 +647,13 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
         total_int = int(round(total))
         risk_scores.append(total_int)
         risk_levels.append(get_risk_level(total_int))
-        risk_reasons.append(
-            " | ".join(val[1] for val in sig_dict.values())
-            if sig_dict
-            else "Подозрительных сигналов не выявлено."
-        )
+        risk_reasons.append(" | ".join(val[1] for val in sig_dict.values()) if sig_dict else "Подозрительных сигналов не выявлено.")
         risk_components.append({k: round(v[0], 1) for k, v in sig_dict.items()})
 
     work["risk_score"] = risk_scores
     work["risk_level"] = risk_levels
     work["risk_reasons"] = risk_reasons
     work["risk_components"] = risk_components
-    work["_row_uid"] = np.arange(n)
 
     # Возвращаем исходный порядок строк
     result_df = work.sort_values("_orig_idx").drop(columns=["_orig_idx"]).reset_index(drop=True)
@@ -728,13 +695,12 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     acc_records = []
     sent_grp = result_df.groupby("sender_account")
     recv_grp = result_df.groupby("receiver_account")
-    empty_df = result_df.iloc[0:0]
     for acc in all_accounts:
-        s_df = sent_grp.get_group(acc) if acc in sent_grp.groups else empty_df
-        r_df = recv_grp.get_group(acc) if acc in recv_grp.groups else empty_df
-        rel = pd.concat([s_df, r_df]).drop_duplicates(subset=["_row_uid"])
+        s_df = sent_grp.get_group(acc) if acc in sent_grp.groups else result_df.iloc[0:0]
+        r_df = recv_grp.get_group(acc) if acc in recv_grp.groups else result_df.iloc[0:0]
+        rel = pd.concat([s_df, r_df]).drop_duplicates(subset=["transaction_id"])
         if len(rel) > 0:
-            acc_risk = int(round(min(100.0, 0.7 * float(rel["risk_score"].max()) + 0.3 * float(rel["risk_score"].mean()))))
+            acc_risk = int(round(min(100.0, 0.7 * rel["risk_score"].max() + 0.3 * rel["risk_score"].mean())))
         else:
             acc_risk = 0
         counterparties = set(s_df["receiver_account"]).union(set(r_df["sender_account"]))
@@ -745,13 +711,13 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
             "account": acc,
             "account_risk_score": acc_risk,
             "risk_level": get_risk_level(acc_risk),
-            "in_tx": int(len(r_df)),
-            "out_tx": int(len(s_df)),
+            "in_tx": len(r_df),
+            "out_tx": len(s_df),
             "in_sum": round(float(r_df["amount"].sum()), 2),
             "out_sum": round(float(s_df["amount"].sum()), 2),
-            "unique_counterparties": int(len(counterparties)),
+            "unique_counterparties": len(counterparties),
             "signals": ", ".join(sorted(all_sigs)) if all_sigs else "none",
-            "community_id": int(community_map.get(acc, 0)),
+            "community_id": community_map.get(acc, 0),
             "ai_anomalous": acc in ai_anomalous_accounts,
         })
     accounts_df = pd.DataFrame(acc_records).sort_values("account_risk_score", ascending=False).reset_index(drop=True)
@@ -761,321 +727,358 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     for c_id, grp in accounts_df.groupby("community_id"):
         if c_id == 0:
             continue
-        c_accs = set(grp["account"])
-        c_tx = result_df[result_df["sender_account"].isin(c_accs) | result_df["receiver_account"].isin(c_accs)]
+        nodes_set = set(grp["account"])
+        sub_tx = result_df[result_df["sender_account"].isin(nodes_set) & result_df["receiver_account"].isin(nodes_set)]
         comm_records.append({
             "community_id": int(c_id),
-            "accounts_count": int(len(grp)),
-            "high_risk_accounts": int((grp["risk_level"] == "High Risk").sum()),
-            "medium_risk_accounts": int((grp["risk_level"] == "Medium Risk").sum()),
+            "accounts_count": len(grp),
+            "tx_count": len(sub_tx),
+            "total_volume": round(float(sub_tx["amount"].sum()), 2),
             "avg_risk": round(float(grp["account_risk_score"].mean()), 1),
             "max_risk": int(grp["account_risk_score"].max()),
-            "tx_count": int(len(c_tx)),
-            "total_volume": round(float(c_tx["amount"].sum()), 2),
         })
-    communities_df = (
-        pd.DataFrame(comm_records).sort_values("max_risk", ascending=False).reset_index(drop=True)
-        if comm_records
-        else pd.DataFrame(columns=[
-            "community_id", "accounts_count", "high_risk_accounts", "medium_risk_accounts",
-            "avg_risk", "max_risk", "tx_count", "total_volume",
-        ])
-    )
-
-    patterns_df = (
-        pd.DataFrame(detected_patterns)
-        if detected_patterns
-        else pd.DataFrame(columns=["type", "path", "tx_ids", "amount_start"])
-    )
-
-    clean_result_df = result_df.drop(columns=["_row_uid"]).reset_index(drop=True)
+    communities_df = pd.DataFrame(comm_records)
+    if not communities_df.empty:
+        communities_df = communities_df.sort_values(["max_risk", "total_volume"], ascending=False).reset_index(drop=True)
 
     return {
-        "transactions_df": clean_result_df,
+        "df": result_df,
         "accounts_df": accounts_df,
         "communities_df": communities_df,
-        "patterns_df": patterns_df,
-        "graph": G,
-        "community_map": community_map,
         "community_algo": community_algo,
+        "graph": G,
         "ai_status": ai_status,
-        "ai_anomalous_count": len(ai_anomalous_accounts),
+        "ai_checked": len(acc_features),
+        "ai_anomalies": len(ai_anomalous_accounts),
+        "multihop_chains": multihop_chains,
+        "splitting_chains": splitting_chains,
+        "cycles_count": len(detected_cycles),
+        "has_age": has_age_col,
     }
 
 
-def build_graph_figure(
-    G: nx.DiGraph,
-    community_map: Dict[str, int],
-    acc_risk_map: Dict[str, int],
-    mode: str = "Весь граф",
-    focus_acc: Optional[str] = None,
-    max_nodes: int = 120,
-) -> Tuple[go.Figure, str]:
-    """Строит граф транзакций в едином стиле."""
-    if G.number_of_nodes() == 0:
-        return go.Figure(), "Граф пуст."
-
-    note = ""
-    if mode == "Окрестность счёта (до 2 шагов)" and focus_acc and focus_acc in G:
-        hop1 = {focus_acc} | set(G.predecessors(focus_acc)) | set(G.successors(focus_acc))
-        hop2 = set(hop1)
-        for u in list(hop1):
-            hop2.update(G.predecessors(u))
-            hop2.update(G.successors(u))
-        sub = G.subgraph(hop2).copy()
-        note = f"Окрестность счёта {focus_acc} (до 2 шагов): {sub.number_of_nodes()} узлов, {sub.number_of_edges()} связей."
-    else:
-        if G.number_of_nodes() > max_nodes:
-            top_nodes = sorted(
-                G.nodes(),
-                key=lambda x: (acc_risk_map.get(x, 0), G.in_degree(x) + G.out_degree(x)),
-                reverse=True,
-            )[:max_nodes]
-            sub = G.subgraph(top_nodes).copy()
-            note = f"Отображены топ-{max_nodes} счетов из {G.number_of_nodes()} по риску и связности."
-        else:
-            sub = G.copy()
-            note = f"Полный граф: {sub.number_of_nodes()} счетов, {sub.number_of_edges()} связей."
-
-    pos = nx.spring_layout(sub, seed=42, k=1.2 / max(1.0, np.sqrt(max(sub.number_of_nodes(), 1))))
-
-    ex, ey, hx, hy, htext = [], [], [], [], []
-    for u, v, d in sub.edges(data=True):
-        x0, y0 = float(pos[u][0]), float(pos[u][1])
-        x1, y1 = float(pos[v][0]), float(pos[v][1])
-        ex.extend([x0, x1, None])
-        ey.extend([y0, y1, None])
-        hx.append(0.5 * (x0 + x1))
-        hy.append(0.5 * (y0 + y1))
-        htext.append(
-            f"{u} → {v}<br>Операций: {d.get('count', 1)} | Сумма: {d.get('weight', 0):,.2f} | Макс. риск: {d.get('max_risk', 0)}"
-        )
-
-    edge_trace = go.Scatter(
-        x=ex, y=ey, mode="lines", hoverinfo="none",
-        line=dict(width=1.2, color="rgba(139, 148, 158, 0.45)"),
-    )
-    edge_hover = go.Scatter(
-        x=hx, y=hy, mode="markers", hoverinfo="text", text=htext,
-        marker=dict(size=7, color="rgba(88, 166, 255, 0.01)"),
-    )
-
-    nx_list, ny_list, n_text, n_color, n_size = [], [], [], [], []
-    for node in sub.nodes():
-        x, y = float(pos[node][0]), float(pos[node][1])
-        nx_list.append(x)
-        ny_list.append(y)
-        r_val = acc_risk_map.get(node, 0)
-        n_color.append(r_val)
-        n_size.append(10.0 + min(16.0, r_val * 0.15))
-        n_text.append(
-            f"Счёт: {node}<br>Риск: {r_val} ({get_risk_level(r_val)})<br>Сообщество: #{community_map.get(node, 0)}"
-        )
-
-    node_trace = go.Scatter(
-        x=nx_list, y=ny_list, mode="markers", hoverinfo="text", text=n_text,
-        marker=dict(
-            showscale=True,
-            colorscale=[[0.0, "#3FB950"], [0.4, "#D29922"], [0.7, "#F85149"], [1.0, "#FF7B72"]],
-            cmin=0, cmax=100, color=n_color, size=n_size,
-            line=dict(width=1.5, color="#0E1117"),
-            colorbar=dict(title="Риск"),
-        ),
-    )
-
-    fig = go.Figure(data=[edge_trace, edge_hover, node_trace])
-    fig.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#0E1117",
-        plot_bgcolor="#161B22",
-        margin=dict(l=10, r=10, t=25, b=10),
-        showlegend=False,
-        xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-        yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-    )
-    return fig, note
-
-
 # =============================================================================
-# 5. ИНТЕРФЕЙС STREAMLIT (БАЗОВЫЙ ПОРЯДОК ЭЛЕМЕНТОВ И КНОПОК)
+# 5. САЙДБАР И ЗАГРУЗКА ДАННЫХ
 # =============================================================================
-st.title("🔍 TRACE Lite | Synapse")
-st.markdown(
-    '<div class="disclaimer-box">'
-    "<b>Аналитический прототип (QUATATHON 2027):</b> оценка риска транзакций и счетов по правилам "
-    "поведения, денежным потокам (циклы, Multi-hop, Splitting, быстрый транзит), графовым сообществам "
-    "и модели <code>IsolationForest</code>. Результаты носят аналитический характер для приоритезации проверки."
-    "</div>",
-    unsafe_allow_html=True,
-)
-
 with st.sidebar:
-    st.header("Данные")
-    uploaded_file = st.file_uploader("Загрузите CSV", type=["csv"])
-    use_demo = st.checkbox("Демо-набор (1 000 операций)", value=uploaded_file is None)
+    st.markdown("## TRACE Lite")
+    st.caption("**Команда Synapse** | QUATATHON 2027")
+    st.markdown("*\"Follow the money. Reveal the network. Protect the people.\"*")
     st.divider()
-    st.header("Фильтры")
-    risk_levels_sel = st.multiselect(
-        "Уровень риска",
-        options=["Low Risk", "Medium Risk", "High Risk"],
-        default=["Low Risk", "Medium Risk", "High Risk"],
-    )
-    min_risk_val = st.slider("Мин. риск-балл", 0, 100, 0)
-    search_text = st.text_input("Поиск (ID, счёт, город, причина)", "").strip()
 
-raw_bytes: Optional[bytes] = None
-source_info = ""
-if uploaded_file is not None and not use_demo:
-    raw_bytes = uploaded_file.getvalue()
-    source_info = f"Файл: {uploaded_file.name}"
-elif use_demo:
-    raw_bytes = generate_demo_csv()
-    source_info = "Демо-данные (seed=42, 1 000 строк)"
+    data_source = st.radio(
+        "Источник данных",
+        ["Загрузить CSV", "Демо-набор (1000 транзакций)"],
+        index=0,
+    )
+    uploaded_file = None
+    raw_bytes = None
+    file_name = ""
+
+    if data_source == "Загрузить CSV":
+        uploaded_file = st.file_uploader("Загрузите файл транзакций (.csv)", type=["csv"])
+        if uploaded_file is not None:
+            raw_bytes = uploaded_file.getvalue()
+            file_name = uploaded_file.name
+    else:
+        raw_bytes = generate_demo_csv()
+        file_name = "demo_trace_1000.csv"
+
+    st.divider()
+    page = st.radio(
+        "Навигация",
+        [
+            "1. Dashboard",
+            "2. Data",
+            "3. Risk Analysis",
+            "4. Account Analysis",
+            "5. Network Graph",
+            "6. Communities",
+            "7. AI Analysis",
+            "8. Data Integrity",
+            "9. Export",
+        ],
+    )
 
 if raw_bytes is None:
-    st.info("Загрузите CSV-файл или включите демо-набор (1 000 операций).")
+    st.title("TRACE Lite — Финансовый Antifraud-анализ")
+    st.markdown(
+        '<div class="disclaimer-box"><b>Важно:</b> TRACE Lite использует демонстрационные эвристики и '
+        "Isolation Forest для выявления статистических аномалий. Высокий риск означает необходимость "
+        "дополнительной проверки, а не доказательство мошенничества.</div>",
+        unsafe_allow_html=True,
+    )
+    st.info("Загрузите CSV-файл в боковой панели или переключитесь на «Демо-набор (1000 транзакций)».")
     st.stop()
 
 file_hash = compute_sha256(raw_bytes)
-df_clean, err_msg, prep_stats = preprocess_dataframe(raw_bytes)
-if err_msg or df_clean is None:
-    st.error(err_msg or "Ошибка обработки файла.")
+df_clean, err_msg, load_stats = preprocess_dataframe(raw_bytes)
+if err_msg:
+    st.error(f"Ошибка загрузки файла: {err_msg}")
     st.stop()
 
-res = run_trace_analysis(df_clean)
-tx_df: pd.DataFrame = res["transactions_df"]
-acc_df: pd.DataFrame = res["accounts_df"]
-comm_df: pd.DataFrame = res["communities_df"]
-pat_df: pd.DataFrame = res["patterns_df"]
+if "baseline_hash" not in st.session_state or st.session_state.get("baseline_file") != file_name:
+    st.session_state["baseline_hash"] = file_hash
+    st.session_state["baseline_file"] = file_name
 
-filtered_tx = tx_df[
-    tx_df["risk_level"].isin(risk_levels_sel) & (tx_df["risk_score"] >= min_risk_val)
-].copy()
-if search_text:
-    ql = search_text.lower()
-    s_cols = [
-        c for c in ["transaction_id", "sender_account", "receiver_account", "city", "channel", "risk_reasons"]
-        if c in filtered_tx.columns
-    ]
-    m = pd.Series(False, index=filtered_tx.index)
-    for c in s_cols:
-        m = m | filtered_tx[c].astype(str).str.lower().str.contains(ql, na=False)
-    filtered_tx = filtered_tx[m]
+with st.spinner("Выполняется анализ транзакций, AI-модели и графа связей..."):
+    analysis = run_trace_analysis(df_clean)
 
-st.caption(f"{source_info} · **SHA-256:** `{file_hash[:16]}...` · **AI:** {res['ai_status']}")
+res_df = analysis["df"]
+acc_df = analysis["accounts_df"]
+comm_df = analysis["communities_df"]
 
-# Метрики
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Операций", f"{len(tx_df):,}")
-c2.metric("High Risk", f"{int((tx_df['risk_level'] == 'High Risk').sum()):,}")
-c3.metric("Medium Risk", f"{int((tx_df['risk_level'] == 'Medium Risk').sum()):,}")
-c4.metric("Паттернов", f"{len(pat_df):,}")
+# Предупреждение о дубликатах/пропущенных строках
+if load_stats.get("dropped_invalid", 0) > 0:
+    st.sidebar.warning(f"Отброшено некорректных строк: {load_stats['dropped_invalid']}")
+if load_stats.get("duplicate_ids", 0) > 0:
+    st.sidebar.info(f"Обнаружены повторяющиеся transaction_id: {load_stats['duplicate_ids']}")
 
-# Графики
-g1, g2 = st.columns(2)
-with g1:
-    lvl_counts = (
-        tx_df["risk_level"]
-        .value_counts()
-        .reindex(["Low Risk", "Medium Risk", "High Risk"], fill_value=0)
-        .reset_index()
-    )
-    lvl_counts.columns = ["risk_level", "count"]
-    fig_lvl = px.bar(
-        lvl_counts, x="risk_level", y="count", color="risk_level",
-        title="Распределение по уровням риска",
-        color_discrete_map={"Low Risk": "#3FB950", "Medium Risk": "#D29922", "High Risk": "#F85149"},
-        template="plotly_dark",
-    )
-    fig_lvl.update_layout(paper_bgcolor="#0E1117", plot_bgcolor="#161B22", showlegend=False)
-    st.plotly_chart(fig_lvl, use_container_width=True)
-
-with g2:
-    daily_amt = (
-        tx_df.assign(day=tx_df["timestamp"].dt.floor("D"))
-        .groupby("day", as_index=False)["amount"].sum()
-    )
-    fig_day = px.line(
-        daily_amt, x="day", y="amount", markers=True,
-        title="Объём переводов по дням (UTC)",
-        template="plotly_dark",
-    )
-    fig_day.update_traces(line=dict(color="#58A6FF", width=2.5))
-    fig_day.update_layout(paper_bgcolor="#0E1117", plot_bgcolor="#161B22")
-    st.plotly_chart(fig_day, use_container_width=True)
-
-# Топ рисковых операций с бейджами
-st.subheader("Топ рисковых операций")
-for _, r_row in tx_df.sort_values("risk_score", ascending=False).head(10).iterrows():
-    badge = format_badge(str(r_row["risk_level"]), int(r_row["risk_score"]))
+# =============================================================================
+# 6. РАЗДЕЛЫ ПРИЛОЖЕНИЯ
+# =============================================================================
+if page == "1. Dashboard":
+    st.title("Dashboard — Обзор финансовой активности")
     st.markdown(
-        f"**{r_row['transaction_id']}** · `{r_row['sender_account']}` → `{r_row['receiver_account']}` · "
-        f"**{r_row['amount']:,.2f}** · {badge} — {r_row['risk_reasons']}",
+        '<div class="disclaimer-box"><b>Дисклеймер:</b> Все оценки являются демонстрационными эвристиками. '
+        "Высокий уровень риска означает необходимость ручной проверки аналитиком.</div>",
         unsafe_allow_html=True,
     )
 
-# Таблица транзакций
-st.subheader("Транзакции")
-tx_cols = [
-    c for c in [
-        "transaction_id", "timestamp", "sender_account", "receiver_account",
-        "amount", "channel", "city", "risk_score", "risk_level", "risk_reasons",
-    ]
-    if c in filtered_tx.columns
-]
-st.dataframe(filtered_tx[tx_cols], use_container_width=True, hide_index=True)
+    high_cnt = int((res_df["risk_level"] == "High Risk").sum())
+    med_cnt = int((res_df["risk_level"] == "Medium Risk").sum())
+    low_cnt = int((res_df["risk_level"] == "Low Risk").sum())
+    patterns_cnt = len(analysis["multihop_chains"]) + len(analysis["splitting_chains"]) + analysis["cycles_count"]
 
-# Счета и паттерны
-st.subheader("Счета")
-st.dataframe(acc_df, use_container_width=True, hide_index=True)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total Transactions", f"{len(res_df):,}")
+    c2.metric("Total Accounts", f"{len(acc_df):,}")
+    c3.metric("Total Volume", f"{res_df['amount'].sum():,.2f}")
+    c4.metric("AI Anomalies", analysis["ai_anomalies"])
 
-st.subheader("Потоковые паттерны")
-if pat_df.empty:
-    st.info("Паттерны не найдены.")
-else:
-    st.dataframe(pat_df, use_container_width=True, hide_index=True)
+    c5, c6, c7, c8 = st.columns(4)
+    c5.metric("High Risk", high_cnt)
+    c6.metric("Medium Risk", med_cnt)
+    c7.metric("Low Risk", low_cnt)
+    c8.metric("Flow Patterns", patterns_cnt)
 
-# Граф и сообщества
-st.subheader("Граф транзакций и сообщества")
-acc_risk_map = dict(zip(acc_df["account"], acc_df["account_risk_score"]))
-gm_left, gm_right = st.columns([1, 2])
-with gm_left:
-    graph_mode = st.radio("Режим графа", ["Весь граф", "Окрестность счёта (до 2 шагов)"])
-with gm_right:
-    focus_acc = st.selectbox(
-        "Счёт",
-        options=acc_df["account"].tolist() if not acc_df.empty else [""],
-        disabled=(graph_mode != "Окрестность счёта (до 2 шагов)"),
-    )
-fig_g, g_note = build_graph_figure(
-    res["graph"], res["community_map"], acc_risk_map,
-    mode=graph_mode, focus_acc=focus_acc if graph_mode == "Окрестность счёта (до 2 шагов)" else None,
-)
-st.caption(g_note)
-if len(fig_g.data) > 0:
-    st.plotly_chart(fig_g, use_container_width=True)
+    g1, g2 = st.columns(2)
+    with g1:
+        lvl_counts = res_df["risk_level"].value_counts().reindex(["Low Risk", "Medium Risk", "High Risk"], fill_value=0).reset_index()
+        lvl_counts.columns = ["risk_level", "count"]
+        fig_lvl = px.pie(
+            lvl_counts, names="risk_level", values="count",
+            title="Распределение уровней риска",
+            color="risk_level",
+            color_discrete_map={"Low Risk": "#3FB950", "Medium Risk": "#D29922", "High Risk": "#F85149"},
+            template="plotly_dark", hole=0.45,
+        )
+        st.plotly_chart(fig_lvl, use_container_width=True)
+    with g2:
+        fig_score = px.histogram(
+            res_df, x="risk_score", nbins=20,
+            title="Распределение баллов риска (0–100)",
+            color_discrete_sequence=["#2DD4BF"],
+            template="plotly_dark",
+        )
+        st.plotly_chart(fig_score, use_container_width=True)
 
-if not comm_df.empty:
-    st.dataframe(comm_df, use_container_width=True, hide_index=True)
+    g3, g4 = st.columns(2)
+    with g3:
+        ts_daily = res_df.set_index("timestamp").resample("D").size().reset_index(name="count")
+        fig_time = px.line(
+            ts_daily, x="timestamp", y="count",
+            title="Количество транзакций по времени (UTC)",
+            markers=True, color_discrete_sequence=["#58A6FF"],
+            template="plotly_dark",
+        )
+        st.plotly_chart(fig_time, use_container_width=True)
+    with g4:
+        top_senders = res_df.groupby("sender_account")["amount"].sum().nlargest(10).reset_index()
+        fig_top = px.bar(
+            top_senders, x="amount", y="sender_account", orientation="h",
+            title="Топ-10 отправителей по объёму",
+            color_discrete_sequence=["#38BDF8"],
+            template="plotly_dark",
+        )
+        fig_top.update_layout(yaxis={"categoryorder": "total ascending"})
+        st.plotly_chart(fig_top, use_container_width=True)
 
-# Целостность и выгрузка
-st.subheader("Целостность данных и экспорт")
-st.caption(f"SHA-256: `{file_hash}` | Исходных строк: {prep_stats['initial_rows']} | Валидных: {len(tx_df)} | Отброшено: {prep_stats['dropped_invalid']}")
+    if "channel" in res_df.columns or "city" in res_df.columns:
+        g5, g6 = st.columns(2)
+        if "channel" in res_df.columns:
+            with g5:
+                ch_df = res_df["channel"].value_counts().reset_index()
+                ch_df.columns = ["channel", "count"]
+                st.plotly_chart(px.bar(ch_df, x="channel", y="count", title="Операции по каналам", template="plotly_dark", color_discrete_sequence=["#2DD4BF"]), use_container_width=True)
+        if "city" in res_df.columns:
+            with g6:
+                ct_df = res_df["city"].value_counts().head(10).reset_index()
+                ct_df.columns = ["city", "count"]
+                st.plotly_chart(px.bar(ct_df, x="city", y="count", title="Операции по городам (топ-10)", template="plotly_dark", color_discrete_sequence=["#58A6FF"]), use_container_width=True)
 
-exp_tx = tx_df.copy()
-exp_tx["risk_components"] = exp_tx["risk_components"].apply(lambda x: json.dumps(x, ensure_ascii=False))
-b1, b2 = st.columns(2)
-with b1:
-    st.download_button(
-        "Скачать транзакции (CSV)",
-        data=exp_tx.to_csv(index=False).encode("utf-8-sig"),
-        file_name="trace_lite_transactions.csv",
-        mime="text/csv",
-    )
-with b2:
-    st.download_button(
-        "Скачать счета (CSV)",
-        data=acc_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="trace_lite_accounts.csv",
-        mime="text/csv",
-    )
+elif page == "2. Data":
+    st.title("Data — Полная таблица транзакций")
+    st.caption(f"Всего проанализировано и доступно строк: **{len(res_df):,}** (ограничение в 500 строк отсутствует).")
+
+    f1, f2 = st.columns([1, 2])
+    with f1:
+        lvl_filter = st.multiselect(
+            "Фильтр по уровню риска",
+            ["High Risk", "Medium Risk", "Low Risk"],
+            default=["High Risk", "Medium Risk", "Low Risk"],
+        )
+    with f2:
+        search_q = st.text_input("Поиск по transaction_id или счёту", "").strip().lower()
+
+    view_df = res_df[res_df["risk_level"].isin(lvl_filter)].copy()
+    if search_q:
+        view_df = view_df[
+            view_df["transaction_id"].str.lower().str.contains(search_q, na=False)
+            | view_df["sender_account"].str.lower().str.contains(search_q, na=False)
+            | view_df["receiver_account"].str.lower().str.contains(search_q, na=False)
+        ]
+
+    st.write(f"Показано строк: **{len(view_df):,}**")
+    display_cols = ["transaction_id", "sender_account", "receiver_account", "amount", "timestamp", "risk_score", "risk_level", "risk_reasons"]
+    st.dataframe(view_df[display_cols], use_container_width=True, height=560)
+
+    csv_full = view_df.drop(columns=["risk_components"]).to_csv(index=False).encode("utf-8")
+    st.download_button("Скачать отфильтрованный CSV", data=csv_full, file_name="trace_lite_full_data.csv", mime="text/csv")
+
+elif page == "3. Risk Analysis":
+    st.title("Risk Analysis — Разбор подозрительных операций и цепочек")
+    st.subheader("Найденные структуры движения денег")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Циклы A → B → C → A", analysis["cycles_count"])
+    c2.metric("Multi-hop Pass-through", len(analysis["multihop_chains"]))
+    c3.metric("Suspicious Splitting", len(analysis["splitting_chains"]))
+
+    if analysis["multihop_chains"]:
+        with st.expander(f"Multi-hop цепочки ({len(analysis['multihop_chains'])})", expanded=True):
+            st.dataframe(pd.DataFrame(analysis["multihop_chains"]), use_container_width=True)
+    if analysis["splitting_chains"]:
+        with st.expander(f"Suspicious Splitting ({len(analysis['splitting_chains'])})", expanded=True):
+            st.dataframe(pd.DataFrame(analysis["splitting_chains"]), use_container_width=True)
+
+    st.divider()
+    st.subheader("Операции с повышенным риском (Medium / High)")
+    susp = res_df[res_df["risk_score"] >= 40].sort_values("risk_score", ascending=False)
+    if susp.empty:
+        st.success("Операций с уровнем Medium или High Risk не обнаружено.")
+    else:
+        st.dataframe(
+            susp[["transaction_id", "sender_account", "receiver_account", "amount", "risk_score", "risk_level", "risk_reasons"]],
+            use_container_width=True,
+        )
+        sel_tx = st.selectbox("Детализация вклада сигналов для транзакции:", susp["transaction_id"].tolist())
+        tx_row = susp[susp["transaction_id"] == sel_tx].iloc[0]
+        comp_df = pd.DataFrame(list(tx_row["risk_components"].items()), columns=["Сигнал", "Баллы"])
+        st.write(f"**Объяснение:** {tx_row['risk_reasons']}")
+        st.bar_chart(comp_df.set_index("Сигнал"))
+
+elif page == "4. Account Analysis":
+    st.title("Account Analysis — Профили счетов")
+    st.caption("Оценка счёта рассчитывается по формуле: `70% × max(risk) + 30% × mean(risk)` (ограничение 0–100).")
+    q_acc = st.text_input("Поиск счёта", "").strip().lower()
+    show_acc = acc_df[acc_df["account"].str.lower().str.contains(q_acc, na=False)] if q_acc else acc_df
+    st.dataframe(show_acc, use_container_width=True, height=520)
+
+elif page == "5. Network Graph":
+    st.title("Network Graph — Интерактивный граф денежных связей")
+    G = analysis["graph"]
+    risk_map = dict(zip(acc_df["account"], acc_df["risk_level"]))
+    score_map = dict(zip(acc_df["account"], acc_df["account_risk_score"]))
+
+    mode = st.radio("Режим отображения", ["Весь граф", "Окрестность счёта (до 2 шагов)"], horizontal=True)
+    sub_G = G
+    if mode == "Окрестность счёта (до 2 шагов)":
+        focus_acc = st.selectbox("Выберите счёт:", acc_df["account"].tolist())
+        nodes_2 = set(nx.single_source_shortest_path_length(G.to_undirected(), focus_acc, cutoff=2).keys())
+        sub_G = G.subgraph(nodes_2).copy()
+    elif G.number_of_nodes() > 250:
+        min_r = st.slider("Слишком много узлов (>250). Фильтр по мин. риску счёта:", 0, 100, 20)
+        keep_nodes = [n for n in G.nodes() if score_map.get(n, 0) >= min_r]
+        sub_G = G.subgraph(keep_nodes).copy()
+        st.caption(f"Отображается {sub_G.number_of_nodes()} из {G.number_of_nodes()} счетов (фильтр для читаемости).")
+
+    if sub_G.number_of_nodes() == 0:
+        st.info("Нет узлов, удовлетворяющих фильтру.")
+    else:
+        pos = nx.spring_layout(sub_G, seed=42, k=0.45)
+        edge_x, edge_y = [], []
+        for u, v in sub_G.edges():
+            x0, y0 = pos[u]
+            x1, y1 = pos[v]
+            edge_x += [x0, x1, None]
+            edge_y += [y0, y1, None]
+
+        edge_trace = go.Scatter(
+            x=edge_x, y=edge_y, line=dict(width=1.0, color="#4B5563"),
+            hoverinfo="none", mode="lines",
+        )
+        node_x, node_y, node_color, node_text = [], [], [], []
+        color_dict = {"High Risk": "#F85149", "Medium Risk": "#D29922", "Low Risk": "#3FB950"}
+        for n in sub_G.nodes():
+            x, y = pos[n]
+            node_x.append(x)
+            node_y.append(y)
+            lvl = risk_map.get(n, "Low Risk")
+            node_color.append(color_dict[lvl])
+            node_text.append(f"{n}<br>Риск: {score_map.get(n, 0)} ({lvl})")
+
+        node_trace = go.Scatter(
+            x=node_x, y=node_y, mode="markers", hoverinfo="text", text=node_text,
+            marker=dict(size=12, color=node_color, line=dict(width=1, color="#E6EDF3")),
+        )
+        fig_net = go.Figure(data=[edge_trace, node_trace])
+        fig_net.update_layout(
+            template="plotly_dark", showlegend=False, hovermode="closest",
+            margin=dict(b=10, l=10, r=10, t=30),
+            xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+            yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+            height=600,
+        )
+        st.plotly_chart(fig_net, use_container_width=True)
+
+elif page == "6. Communities":
+    st.title("Communities — Структурно связанные сообщества счетов")
+    st.caption(f"Используемый алгоритм: **{analysis['community_algo']}**. Сообщество отражает только топологию переводов и не является признаком преступной группы.")
+    if comm_df.empty:
+        st.info("Подходящие сообщества не обнаружены.")
+    else:
+        st.dataframe(comm_df, use_container_width=True)
+
+elif page == "7. AI Analysis":
+    st.title("AI Analysis — Результаты Isolation Forest")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Проверено счетов", analysis["ai_checked"])
+    c2.metric("Аномальных счетов", analysis["ai_anomalies"])
+    c3.metric("Статус модели", "OK" if analysis["ai_status"] == "OK" else "Fallback")
+    st.info(f"Статус: {analysis['ai_status']}. Isolation Forest ищет статистические аномалии поведения (максимальный вклад в риск ограничен +{CONFIG['weights']['ai_anomaly_max']}).")
+    anom_df = acc_df[acc_df["ai_anomalous"]]
+    if not anom_df.empty:
+        st.dataframe(anom_df, use_container_width=True)
+    else:
+        st.success("Статистических аномалий на уровне счетов не выявлено.")
+
+elif page == "8. Data Integrity":
+    st.title("Data Integrity — Демонстрационная проверка целостности")
+    st.caption("Используется криптографический хеш SHA-256. Это демонстрационный механизм проверки неизменности файла, а не распределённый blockchain.")
+    st.code(f"Файл: {file_name}\nBaseline SHA-256: {st.session_state['baseline_hash']}\nТекущий SHA-256:  {file_hash}", language="text")
+    if file_hash == st.session_state["baseline_hash"]:
+        st.success("Статус: целостность подтверждена — содержимое файла совпадает с исходным.")
+    else:
+        st.error("Статус: обнаружено изменение содержимого файла!")
+
+elif page == "9. Export":
+    st.title("Export — Выгрузка результатов")
+    results_csv = res_df[["transaction_id", "risk_score"]].to_csv(index=False).encode("utf-8")
+    extended_csv = res_df.drop(columns=["risk_components"]).to_csv(index=False).encode("utf-8")
+
+    st.subheader("1. Официальный файл results.csv")
+    st.caption("Содержит ровно две колонки: `transaction_id,risk_score`. Порядок строк полностью соответствует исходному файлу.")
+    st.download_button("Скачать results.csv", data=results_csv, file_name="results.csv", mime="text/csv")
+
+    st.subheader("2. Расширенный отчёт с объяснениями")
+    st.download_button("Скачать trace_lite_report.csv", data=extended_csv, file_name="trace_lite_report.csv", mime="text/csv")
