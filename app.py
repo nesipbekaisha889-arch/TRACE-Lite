@@ -471,8 +471,18 @@ tab_data, tab_risk, tab_graph = st.tabs(["📁 Данные", "⚠️ Риски
 
 with tab_data:
     st.subheader("Загруженные транзакции")
-    st.caption(f"Все {len(view):,} транзакции показаны; анализ выполняется по всему файлу.")
     view = pd.DataFrame({
+        "transaction_id": df["_txid"],
+        "sender": df["_sender"],
+        "receiver": df["_receiver"],
+        "amount": df["_amount"],
+        "timestamp": df["_time"].astype(str),
+        "risk_score": df["_score"],
+        "risk_level": df["_level"]
+    })
+
+    st.caption(f"Все {len(view):,} транзакции показаны; анализ выполняется по всему файлу.")
+    st.dataframe(view, use_container_width=True, hide_index=True)
         "transaction_id": df["_txid"],
         "sender": df["_sender"],
         "receiver": df["_receiver"],
