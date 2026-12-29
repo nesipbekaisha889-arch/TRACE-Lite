@@ -61,7 +61,7 @@ TRACE Lite — наш проект для QUATATHON 2027. Мы хотели сд
 Сначала клонируйте репозиторий:
 
 ```bash
-git clone https://github.com/YOUR-USERNAME/TRACE-Lite.git
+git clone https://github.com/nesipbekaisha889-arch/TRACE-Lite.git
 cd TRACE-Lite
 ```
 
