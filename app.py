@@ -366,15 +366,11 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     global_median = float(work["amount"].median()) if n > 0 else 0.0
 
     # Индекс возраста счёта (только известные значения)
-    known_age = {}
-
+    known_age: Dict[str, float] = {}
     age_data = work.dropna(subset=["sender_account_age_days"])
-
-    # Отправитель шотының жасын сақтау
     for _, row in age_data.iterrows():
         account = row["sender_account"]
-        age = row["sender_account_age_days"]
-
+        age = float(row["sender_account_age_days"])
         if account not in known_age:
             known_age[account] = age
         else:
@@ -398,7 +394,6 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
 
     # --- Сигнал 3: Быстрые переводы (скользящее окно 10 мин, >= 3 исходящих) ---
     rapid_win = timedelta(minutes=p["rapid_window_min"])
-    ts_arr = work["timestamp"].values
     for _, grp in work.groupby("sender_account", sort=False):
         idxs = grp.index.to_list()
         if len(idxs) < p["rapid_min_count"]:
@@ -528,21 +523,16 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                     amt3 = float(work.at[i3, "amount"])
                     if not (p["multihop_ratio_min"] <= amt3 / amt2 <= p["multihop_ratio_max"]):
                         continue
-                    # Проверка возраста минимум 2 промежуточных счетов (b, c)
+                    # Оба промежуточных счёта B и C должны быть известны системе и молодыми (<= 30 дней)
                     known_mid = [
                         acc_mid for acc_mid in (b, c)
                         if not pd.isna(known_age.get(acc_mid, np.nan))
                     ]
-
                     young_count = sum(
                         known_age[acc_mid] <= p["young_age_days"]
                         for acc_mid in known_mid
                     )
-
-                    if (
-                        len(known_mid) == 2
-                        and young_count >= p["multihop_min_young_interm"]
-                    ):
+                    if len(known_mid) == 2 and young_count >= p["multihop_min_young_interm"]:
                         reason_mh = f"Multi-hop цепочка {a} → {b} → {c} → {d} в пределах 60 мин с сохранением 65–105% суммы."
                         for ix in (i1, i2, i3):
                             add_signal(ix, "multi_hop", w["multi_hop"], reason_mh)
@@ -569,37 +559,42 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
                 for (t_o, r_o, i_o) in out_list
                 if t_in <= t_o <= (t_in + sp_win) and r_o != hub
             ]
-            # Берём уникальных получателей
-            unique_recv: Dict[str, Tuple[pd.Timestamp, int, float]] = {}
+            # Группируем по уникальным получателям, учитывая ВСЕ исходящие транзакции каждому получателю
+            recv_tx_map: Dict[str, List[Tuple[pd.Timestamp, int, float]]] = {}
             for t_o, r_o, i_o, a_o in cand:
-                if r_o not in unique_recv:
-                    unique_recv[r_o] = (t_o, i_o, a_o)
-            if len(unique_recv) < p["split_min_receivers"]:
+                recv_tx_map.setdefault(r_o, []).append((t_o, i_o, a_o))
+
+            if len(recv_tx_map) < p["split_min_receivers"]:
                 continue
-            total_out = sum(v[2] for v in unique_recv.values())
+
+            total_out = sum(
+                a_o for tx_items in recv_tx_map.values() for (_, _, a_o) in tx_items
+            )
             if not (p["split_ratio_min"] <= total_out / amt_in <= p["split_ratio_max"]):
                 continue
-            # Проверка молодых счетов получателей (если данные есть)
-            young_out = sum(
-                1 for r_o in unique_recv.keys()
-                if not pd.isna(known_age.get(r_o, np.nan)) and known_age[r_o] <= p["young_age_days"]
-            )
-            known_recipients = [
-                 r_o for r_o in unique_recv.keys()
-                 if not pd.isna(known_age.get(r_o, np.nan))
-            ]
 
+            # Если информация о возрасте получателей доступна, проверяем минимум 2 молодых получателя
+            known_recipients = [
+                r_o for r_o in recv_tx_map.keys()
+                if not pd.isna(known_age.get(r_o, np.nan))
+            ]
+            young_out = sum(
+                1 for r_o in known_recipients
+                if known_age[r_o] <= p["young_age_days"]
+            )
             if known_recipients and young_out < p["split_min_young_out"]:
                 continue
-            reason_sp = f"Splitting: счёт {hub} распределил {total_out/amt_in*100:.0f}% входящей суммы между {len(unique_recv)} получателями за 60 мин."
+
+            reason_sp = f"Splitting: счёт {hub} распределил {total_out/amt_in*100:.0f}% входящей суммы между {len(recv_tx_map)} получателями за 60 мин."
             add_signal(in_idx, "splitting", w["splitting"], reason_sp)
             out_tx_ids = [work.at[in_idx, "transaction_id"]]
-            for _, i_o, _ in unique_recv.values():
-                add_signal(i_o, "splitting", w["splitting"], reason_sp)
-                out_tx_ids.append(work.at[i_o, "transaction_id"])
+            for tx_items in recv_tx_map.values():
+                for _, i_o, _ in tx_items:
+                    add_signal(i_o, "splitting", w["splitting"], reason_sp)
+                    out_tx_ids.append(work.at[i_o, "transaction_id"])
             splitting_chains.append({
                 "type": "Suspicious Splitting",
-                "path": f"{hub} → {len(unique_recv)} получателей",
+                "path": f"{hub} → {len(recv_tx_map)} получателей",
                 "tx_ids": out_tx_ids,
                 "amount_start": amt_in,
             })
@@ -675,8 +670,9 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
     work["risk_reasons"] = risk_reasons
     work["risk_components"] = risk_components
 
-    # Возвращаем исходный порядок строк
+    # Возвращаем исходный порядок строк и сохраняем внутренний ключ строки _row_uid
     result_df = work.sort_values("_orig_idx").drop(columns=["_orig_idx"]).reset_index(drop=True)
+    result_df["_row_uid"] = np.arange(len(result_df))
 
     # --- Построение графа и сообществ ---
     G = nx.DiGraph()
@@ -711,14 +707,14 @@ def run_trace_analysis(df: pd.DataFrame) -> Dict:
         for node in undirected.nodes():
             community_map[node] = 0
 
-    # --- Агрегация по счетам (70% max + 30% mean) ---
+    # --- Агрегация по счетам (70% max + 30% mean, без потери строк с одинаковым transaction_id) ---
     acc_records = []
     sent_grp = result_df.groupby("sender_account")
     recv_grp = result_df.groupby("receiver_account")
     for acc in all_accounts:
         s_df = sent_grp.get_group(acc) if acc in sent_grp.groups else result_df.iloc[0:0]
         r_df = recv_grp.get_group(acc) if acc in recv_grp.groups else result_df.iloc[0:0]
-        rel = pd.concat([s_df, r_df]).drop_duplicates(subset=["transaction_id"])
+        rel = pd.concat([s_df, r_df]).drop_duplicates(subset=["_row_uid"])
         if len(rel) > 0:
             acc_risk = int(round(min(100.0, 0.7 * rel["risk_score"].max() + 0.3 * rel["risk_score"].mean())))
         else:
@@ -963,7 +959,8 @@ elif page == "2. Data":
     display_cols = ["transaction_id", "sender_account", "receiver_account", "amount", "timestamp", "risk_score", "risk_level", "risk_reasons"]
     st.dataframe(view_df[display_cols], use_container_width=True, height=560)
 
-    csv_full = view_df.drop(columns=["risk_components"]).to_csv(index=False).encode("utf-8")
+    export_cols = [c for c in view_df.columns if c not in ("risk_components", "_row_uid")]
+    csv_full = view_df[export_cols].to_csv(index=False).encode("utf-8")
     st.download_button("Скачать отфильтрованный CSV", data=csv_full, file_name="trace_lite_full_data.csv", mime="text/csv")
 
 elif page == "3. Risk Analysis":
@@ -1094,7 +1091,8 @@ elif page == "8. Data Integrity":
 elif page == "9. Export":
     st.title("Export — Выгрузка результатов")
     results_csv = res_df[["transaction_id", "risk_score"]].to_csv(index=False).encode("utf-8")
-    extended_csv = res_df.drop(columns=["risk_components"]).to_csv(index=False).encode("utf-8")
+    ext_cols = [c for c in res_df.columns if c not in ("risk_components", "_row_uid")]
+    extended_csv = res_df[ext_cols].to_csv(index=False).encode("utf-8")
 
     st.subheader("1. Официальный файл results.csv")
     st.caption("Содержит ровно две колонки: `transaction_id,risk_score`. Порядок строк полностью соответствует исходному файлу.")
