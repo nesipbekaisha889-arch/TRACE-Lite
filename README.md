@@ -56,22 +56,28 @@ TRACE Lite — наш проект для QUATATHON 2027. Мы хотели сд
 
 ## Запуск проекта
 
+### Открыть веб-приложение
+
+[**TRACE Lite — открыть приложение**](https://trace-litegit-wmsgpnbseu3ujz9hqfd4hv.streamlit.app/)
+
+### Локальный запуск
+
 Для локального запуска понадобится Python 3.10 или новее.
 
-Сначала клонируйте репозиторий:
+**1. Клонируйте репозиторий:**
 
 ```bash
 git clone https://github.com/nesipbekaisha889-arch/TRACE-Lite.git
 cd TRACE-Lite
 ```
 
-Установите зависимости:
+**2. Установите зависимости:**
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Запустите приложение:
+**3. Запустите приложение:**
 
 ```bash
 streamlit run app.py
